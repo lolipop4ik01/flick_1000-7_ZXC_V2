@@ -1250,4 +1250,28 @@ local function createMainGUI()
 
     closeBtn.MouseButton1Click:Connect(function() setMenu(false) end)
     openBtn.MouseButton1Click:Connect(function()
-        if not wasMoved() then setMenu(true) end_!
+        if not wasMoved() then setMenu(true) end
+    end)
+
+    MainGui = gui
+    MainFrame = main
+    CircleButton = openBtn
+end
+-- ========== ЗАПУСК ==========
+if getgenv().FlickCleanup then pcall(getgenv().FlickCleanup) end
+
+getgenv().FlickCleanup = fullUnload
+getgenv().FlickLoaded = true
+getgenv().Flick = flickToMurderer
+
+task.spawn(function()
+    task.wait(0.5)
+    calibrateSensitivity()
+end)
+
+setupKeybind()
+createMainGUI()
+getgenv().FlickMainGui = MainGui
+
+notify("Loaded", 3)
+print("[CORE] Ready.")
