@@ -1,7 +1,9 @@
 --[[
-    ║  Flick To Murderer — MM2 · CORE + KNIFE HUB                             ║
-    ║  • Универсальная папка FlickUI для конфига и картинок             ║
-    ║  • Логика наведения, предикта и поиска дула                       ║
+    ║  MM2 HUB — GUN (Flick To Murderer) + KNIFE v2 · MERGED                    ║
+    ║  • ONE namecall hook (KnifeThrown + Shoot)                                ║
+    ║  • ONE Heartbeat tracker (MotionData)                                     ║
+    ║  • Independent locks: Q = gun (lockedGunTarget), N = knife (lockedKnifeTarget)
+    ║  • Knife WallCheck uses Workspace:Raycast (skip or aim-before-wall)       ║
 ]]
 
 local Players = game:GetService("Players")
@@ -17,36 +19,47 @@ local TweenService = game:GetService("TweenService")
 local LocalPlayer = Players.LocalPlayer
 local UIS = UserInputService
 local RS = RunService
-local LP = LocalPlayer
 local WS = Workspace
+local genv = getgenv()
 
--- Останавливаем предыдущую версию до создания новых соединений.
-if getgenv().GunCleanup then
-    pcall(getgenv().GunCleanup)
+-- ========== CLEAN UP ANY PREVIOUS INSTANCE (old gun / old knife / old hub) ==========
+do
+    local seen = {}
+    for _, name in ipairs({"HubCleanup", "GunCleanup", "Knife2Cleanup"}) do
+        local fn = genv[name]
+        if type(fn) == "function" and not seen[fn] then
+            seen[fn] = true
+            pcall(fn)
+        end
+    end
+    -- An old knife hook may still sit in the metatable: neutralise its handler.
+    genv.Knife2Handler = nil
+    genv.Knife2Running = false
+    genv.GunRunning = false
 end
-if getgenv().Knife2Cleanup then
-    pcall(getgenv().Knife2Cleanup)
+
+local SESSION = {}
+genv.HubSession = SESSION
+genv.HubRunning = true
+
+local function alive()
+    return genv.HubRunning == true and genv.HubSession == SESSION
 end
 
-getgenv().lockedGunTarget = nil
-getgenv().lockedKnifeTarget = nil
-getgenv().Knife2Running = true
-
--- ========== ПУТИ К ПАПКЕ ==========
+-- ========== PATHS ==========
 local FOLDER = "FlickUI"
-local CONFIG_FILE = FOLDER .. "/config.json"
+local CONFIG_FILE = FOLDER .. "/hub.json"
 local BG_FILE = FOLDER .. "/bg.png"
 local ICON_FILE = FOLDER .. "/icon.png"
+local BL_FILE = FOLDER .. "/blacklist.json"
 
 local CustomBg = nil
 local CustomIcon = nil
 
--- Создаем папку, если ее нет
-if makefolder and not isfolder(FOLDER) then
+if makefolder and isfolder and not isfolder(FOLDER) then
     pcall(function() makefolder(FOLDER) end)
 end
 
--- Пытаемся загрузить кастомные ассеты
 if isfile and getcustomasset then
     pcall(function()
         if isfile(BG_FILE) then CustomBg = getcustomasset(BG_FILE) end
@@ -58,8 +71,9 @@ print("[CORE] Folder: " .. FOLDER)
 print("[CORE] Background: " .. (CustomBg and "LOADED" or "default"))
 print("[CORE] Icon: " .. (CustomIcon and "LOADED" or "default"))
 
--- ========== КОНФИГ ==========
+-- ========== CONFIG ==========
 local Config = {
+    -- ===== GUN =====
     Enabled = true,
     Keybind = "X",
     SilentAim = false,
@@ -71,7 +85,7 @@ local Config = {
     ReturnRandomPxY = 79,
     ReturnRandomDelayMs = 23,
     ReturnSpeed = 25,
-    NotificationsEnabled = false,
+    NotificationsEnabled = true,
     EquipGun = true,
     SelfVelocityComp = true,
     AimSpeed = 0.60,
@@ -111,14 +125,23 @@ local Config = {
     CustomTargetName = "",
     RandomWallCheck = true,
     RandomMaxDistance = 500,
-    -- ЛОК ЦЕЛИ ПО БИНДУ
+    -- gun lock (Q)
     LockKey = "Q",
     LockRadius = 180,
     LockMaxDist = 200,
-    KnifeLockKey = "N",
+    -- misc
+    MiscSpeed = false,
+    MiscSpeedValue = 17,
+    MiscJump = false,
+    MiscJumpValue = 51,
+    MiscFov = false,
+    MiscFovValue = 90,
+    -- shared blacklist (gun random mode + all knife targeting)
+    Blacklist = {},
+
+    -- ===== KNIFE =====
     KnifeEnabled = true,
-    KnifeESP = true,
-    KnifeAutoReturn = true,
+    KnifeVisualFlick = true,
     KnifeSpeed = 100,
     KnifeAimHeight = 2.0,
     KnifeMaxDrop = 6,
@@ -127,6 +150,8 @@ local Config = {
     KnifeLeadScale = 0.85,
     KnifeMaxDistance = 70,
     KnifeWallCheck = true,
+    KnifeWallSkip = false,          -- true: skip throw redirect when walled; false: aim just before the wall
+    KnifeESP = true,
     KnifeAimSpeed = 0.9,
     KnifeReturnSpeed = 100,
     KnifeReturnDelay = 0,
@@ -134,59 +159,93 @@ local Config = {
     KnifeReturnRandomPxY = 0,
     KnifeReturnRandomDelayMs = 0,
     KnifeReturnJitter = 0,
+    KnifeAutoReturn = true,
+    KnifeAimToleranceDeg = 0.3,
+    KnifeAimMaxPixels = 1500,
+    KnifeSensitivityPxPerRad = 1843,
+    KnifePingComp = true,
+    KnifeTargetKey = "",            -- opens the knife target list (unbound by default, N is the lock now)
+    KnifeTargetMode = "Cursor: FOV",
+    KnifeCustomName = "",
     KnifeFovRadius = 250,
-    -- MISC
-    MiscSpeed = false,
-    MiscSpeedValue = 17,
-    MiscJump = false,
-    MiscJumpValue = 51,
-    MiscFov = false,
-    MiscFovValue = 90,
-    -- BLACKLIST (общий с ножом через blacklist.json)
-    Blacklist = {}
+    -- knife lock (N)
+    KnifeLockKey = "N",
+    KnifeLockRadius = 180,
+    KnifeLockMaxDist = 200,
 }
 
 local function saveConfig()
     if not writefile then return false end
-    if makefolder and not isfolder(FOLDER) then pcall(function() makefolder(FOLDER) end) end
+    if makefolder and isfolder and not isfolder(FOLDER) then pcall(function() makefolder(FOLDER) end) end
     local ok, json = pcall(function() return HttpService:JSONEncode(Config) end)
     if not ok or not json then return false end
     return pcall(function() writefile(CONFIG_FILE, json) end)
 end
 
-local function loadConfig()
-    local data
-    if readfile and isfile and isfile(CONFIG_FILE) then
-        local ok, d = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
-        if ok and type(d) == "table" then data = d end
-    end
-    -- Миграция старого конфига
-    if not data and readfile and isfile and isfile("flick_mm2_config.json") then
-        local ok, d = pcall(function() return HttpService:JSONDecode(readfile("flick_mm2_config.json")) end)
-        if ok and type(d) == "table" then data = d end
-    end
-    if data then
-        for k, v in pairs(data) do
-            if Config[k] ~= nil then Config[k] = v end
+local function readJson(path)
+    if not (readfile and isfile and isfile(path)) then return nil end
+    local ok, d = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
+    if ok and type(d) == "table" then return d end
+    return nil
+end
+
+-- Old knife2.json used un-prefixed names that collide with the gun's keys.
+local KNIFE_RENAME = {
+    VisualFlick = "KnifeVisualFlick",
+    AimToleranceDeg = "KnifeAimToleranceDeg",
+    AimMaxPixels = "KnifeAimMaxPixels",
+    SensitivityPxPerRad = "KnifeSensitivityPxPerRad",
+    PingComp = "KnifePingComp",
+}
+
+local function applyData(data, filterFn)
+    for k, v in pairs(data) do
+        if Config[k] ~= nil and type(v) == type(Config[k]) then
+            if not filterFn or filterFn(k) then Config[k] = v end
         end
     end
-    if readfile and isfile and isfile(FOLDER .. "/knife2.json") then
-        local ok, knifeData = pcall(function()
-            return HttpService:JSONDecode(readfile(FOLDER .. "/knife2.json"))
-        end)
-        if ok and type(knifeData) == "table" then
-            for k, v in pairs(knifeData) do
-                if string.sub(k, 1, 5) == "Knife" and Config[k] ~= nil then
-                    Config[k] = v
+end
+
+local function loadConfig()
+    local data = readJson(CONFIG_FILE)
+    if data then
+        applyData(data)
+    else
+        -- first run of the hub: migrate the old gun + knife configs
+        local gun = readJson(FOLDER .. "/config.json") or readJson("flick_mm2_config.json")
+        if gun then
+            applyData(gun, function(k) return string.sub(k, 1, 5) ~= "Knife" end)
+        end
+        local knife = readJson(FOLDER .. "/knife2.json")
+        if knife then
+            for k, v in pairs(knife) do
+                local nk = KNIFE_RENAME[k] or k
+                if string.sub(nk, 1, 5) == "Knife" and Config[nk] ~= nil and type(v) == type(Config[nk]) then
+                    Config[nk] = v
                 end
             end
+            -- N used to open the list; it is the knife lock now
+            if Config.KnifeTargetKey == Config.KnifeLockKey then Config.KnifeTargetKey = "" end
         end
+    end
+    if type(Config.Blacklist) ~= "table" then Config.Blacklist = {} end
+    if #Config.Blacklist == 0 then
+        local bl = readJson(BL_FILE)
+        if bl then Config.Blacklist = bl end
     end
     saveConfig()
 end
 loadConfig()
 
--- ========== ХЕЛПЕРЫ ==========
+-- ========== SHARED STATE ==========
+local lockedGunTarget = nil      -- Q
+local lockedKnifeTarget = nil    -- N
+local cameraBusy = false         -- shared: only one camera flick at a time
+local isFlicking = false
+local internalFire = false
+local cachedMurderer = nil
+
+-- ========== HELPERS ==========
 local function getSafeParent()
     local parent = gethui and gethui()
     if parent and typeof(parent) == "Instance" then return parent end
@@ -226,6 +285,145 @@ local function notify(msg, duration)
     end)
 end
 
+local function getPing()
+    local ok, p = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+    return ok and (p / 1000) or 0
+end
+
+local function getTargetDistance(player)
+    if not player or not player.Character then return math.huge end
+    local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+    local myHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp or not myHrp then return math.huge end
+    return (hrp.Position - myHrp.Position).Magnitude
+end
+
+local function isAlive(player)
+    if not player or player == LocalPlayer or not player.Character then return false end
+    local hum = player.Character:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0
+end
+
+local function isBlacklisted(player)
+    if not player then return false end
+    local list = Config.Blacklist
+    if type(list) ~= "table" then return false end
+    for _, n in ipairs(list) do
+        if n == player.Name then return true end
+    end
+    return false
+end
+
+local function saveBlacklist()
+    saveConfig()
+    if writefile then
+        local ok, json = pcall(function() return HttpService:JSONEncode(Config.Blacklist) end)
+        if ok and json then pcall(function() writefile(BL_FILE, json) end) end
+    end
+end
+
+-- Raycast helpers (players' bodies are never walls)
+local function buildCharFilter()
+    local f = {}
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl.Character then f[#f + 1] = pl.Character end
+    end
+    return f
+end
+
+local function makeRayParams(forLineOfSight)
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = buildCharFilter()
+    if forLineOfSight then
+        rp.IgnoreWater = true
+        rp.RespectCanCollide = true
+    end
+    return rp
+end
+
+-- ========== SINGLE MOTION TRACKER (ONE Heartbeat) ==========
+-- Key = Instance (HumanoidRootPart). Used by the knife regression AND the gun's velocity smoothing.
+local MotionData = {}
+setmetatable(MotionData, { __mode = "k" })
+
+local function samplePosition(part)
+    local now = tick()
+    local m = MotionData[part]
+    if not m then
+        m = { hist = {} }
+        MotionData[part] = m
+    end
+    local hist = m.hist
+    hist[#hist + 1] = { p = part.Position, t = now, v = part.AssemblyLinearVelocity }
+    while #hist > 0 and now - hist[1].t > 0.4 do
+        table.remove(hist, 1)
+    end
+    return m
+end
+
+local lastPrune = tick()
+if genv.HubHeartbeatConn then
+    pcall(function() genv.HubHeartbeatConn:Disconnect() end)
+end
+genv.HubHeartbeatConn = RS.Heartbeat:Connect(function()
+    if not alive() then return end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+            if hrp then samplePosition(hrp) end
+        end
+    end
+    -- weak keys alone don't free entries (value holds history): prune by hand
+    local now = tick()
+    if now - lastPrune > 5 then
+        lastPrune = now
+        for part, _ in pairs(MotionData) do
+            if not part.Parent then
+                MotionData[part] = nil
+            end
+        end
+    end
+end)
+
+-- Regression of horizontal velocity over the history window.
+local function regressVelocity(hist, now, pos, ageMin, ageMax)
+    local n, sw, st, sx, sz, stx, stz, stt = 0, 0, 0, 0, 0, 0, 0, 0
+    for i = #hist, 1, -1 do
+        local s = hist[i]
+        local age = now - s.t
+        if age > ageMax then break end
+        if age >= ageMin then
+            local t = -age
+            local x, z = s.p.X - pos.X, s.p.Z - pos.Z
+            sw = sw + 1
+            st = st + t
+            sx = sx + x
+            sz = sz + z
+            stx = stx + t * x
+            stz = stz + t * z
+            stt = stt + t * t
+            n = n + 1
+        end
+    end
+    if n < 3 then return Vector3.zero end
+    local den = sw * stt - st * st
+    if math.abs(den) < 1e-9 then return Vector3.zero end
+    return Vector3.new((sw * stx - st * sx) / den, 0, (sw * stz - st * sz) / den)
+end
+
+local function verticalVelocity(hist, now, pos, age)
+    for i = #hist, 1, -1 do
+        local s = hist[i]
+        local dt = now - s.t
+        if dt >= age then
+            return (pos.Y - s.p.Y) / dt
+        end
+    end
+    return 0
+end
+
+-- ========== GUN: remote / equip / muzzle ==========
 local function findShootRemote(verbose)
     local function log(msg) if verbose then print("[CORE] " .. msg) end end
     local char = LocalPlayer.Character
@@ -268,7 +466,7 @@ local function forceEquipGun()
     local deadline = tick() + Config.EquipTimeout
     while tick() < deadline do
         if char:FindFirstChild("Gun") then return true end
-        RunService.Heartbeat:Wait()
+        RS.Heartbeat:Wait()
     end
     return char:FindFirstChild("Gun") ~= nil
 end
@@ -295,7 +493,13 @@ local function getMuzzlePosition(aimTarget)
     return nil, "no handle"
 end
 
--- ========== SENSITIVITY ==========
+local function fireShoot(remote, a1, a2)
+    internalFire = true
+    pcall(function() remote:FireServer(a1, a2) end)
+    internalFire = false
+end
+
+-- ========== SENSITIVITY (gun) ==========
 local sensitivityPxPerRad = 400
 local sensitivityMeasured = false
 
@@ -310,23 +514,23 @@ local function calibrateSensitivity()
     local cam = workspace.CurrentCamera
     if not cam then return end
     local ok = pcall(function()
-        local oldBehavior = UserInputService.MouseBehavior
+        local oldBehavior = UIS.MouseBehavior
         if oldBehavior ~= Enum.MouseBehavior.LockCenter then
-            pcall(function() UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter end)
-            RunService.RenderStepped:Wait()
+            pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.LockCenter end)
+            RS.RenderStepped:Wait()
         end
-        RunService.RenderStepped:Wait()
+        RS.RenderStepped:Wait()
         local beforeCF = cam.CFrame
         local testPx = 10
         mousemoverel(testPx, 0)
-        RunService.RenderStepped:Wait()
-        RunService.RenderStepped:Wait()
+        RS.RenderStepped:Wait()
+        RS.RenderStepped:Wait()
         local afterCF = cam.CFrame
         mousemoverel(-testPx, 0)
-        RunService.RenderStepped:Wait()
-        RunService.RenderStepped:Wait()
+        RS.RenderStepped:Wait()
+        RS.RenderStepped:Wait()
         if oldBehavior ~= Enum.MouseBehavior.LockCenter then
-            pcall(function() UserInputService.MouseBehavior = oldBehavior end)
+            pcall(function() UIS.MouseBehavior = oldBehavior end)
         end
         local dot = math.clamp(beforeCF.LookVector:Dot(afterCF.LookVector), -1, 1)
         local angle = math.acos(dot)
@@ -337,7 +541,7 @@ local function calibrateSensitivity()
             saveConfig()
             print(string.format("[CORE] Sensitivity measured: %.0f px/rad", sensitivityPxPerRad))
         else
-            local mds = UserInputService.MouseDeltaSensitivity
+            local mds = UIS.MouseDeltaSensitivity
             if mds and mds > 0 then sensitivityPxPerRad = 400 / mds end
             sensitivityMeasured = true
             Config.SensitivityPxPerRad = sensitivityPxPerRad
@@ -351,32 +555,9 @@ local function calibrateSensitivity()
     end
 end
 
-local function getTargetDistance(player)
-    if not player or not player.Character then return math.huge end
-    local hrp = player.Character:FindFirstChild("HumanoidRootPart")
-    local myHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-    if not hrp or not myHrp then return math.huge end
-    return (hrp.Position - myHrp.Position).Magnitude
-end
-
-local function isAlive(player)
-    if not player or player == LocalPlayer or not player.Character then return false end
-    local hum = player.Character:FindFirstChildOfClass("Humanoid")
-    return hum ~= nil and hum.Health > 0
-end
-
-local function isBlacklisted(player)
-    if not player then return false end
-    local list = Config.Blacklist
-    if type(list) ~= "table" then return false end
-    for _, n in ipairs(list) do
-        if n == player.Name then return true end
-    end
-    return false
-end
-
+-- ========== GUN: target selection ==========
 local function isTargetShootable(player)
-   if not isAlive(player) or isBlacklisted(player) then return false end
+    if not isAlive(player) or isBlacklisted(player) then return false end
     if getTargetDistance(player) > Config.RandomMaxDistance then return false end
     if Config.RandomWallCheck then
         local hrp = player.Character:FindFirstChild("HumanoidRootPart")
@@ -416,26 +597,27 @@ local function findCustomTarget()
     return nil
 end
 
-function findTarget(forceMurderer)
-    -- Gun lock is independent from the knife lock.
-    if not forceMurderer then
-        local target = getgenv().lockedGunTarget
-        if target then
-            if target.Parent and isAlive(target) and getTargetDistance(target) <= (Config.LockMaxDist or 200) then
-                return target
+local function findTarget()
+    -- Lock (Q) beats the mode. Dead or too far: released.
+    if lockedGunTarget then
+        local keep = false
+        if lockedGunTarget.Parent and isAlive(lockedGunTarget) then
+            if getTargetDistance(lockedGunTarget) <= (Config.LockMaxDist or 200) then
+                keep = true
             end
-            getgenv().lockedGunTarget = nil
         end
-
-        if Config.TargetMode == "Custom" then
-            local t = findCustomTarget()
-            if t then return t end
-        elseif Config.TargetMode == "Random" then
-            local t = findRandomTarget()
-            if t then return t end
-        end
+        if keep then return lockedGunTarget end
+        print("[CORE] LOCK: target lost, back to mode")
+        lockedGunTarget = nil
     end
 
+    if Config.TargetMode == "Custom" then
+        local t = findCustomTarget()
+        if t then return t end
+    elseif Config.TargetMode == "Random" then
+        local t = findRandomTarget()
+        if t then return t end
+    end
     local byRole, byKnife = nil, nil
     if game.PlaceId == 142823291 then
         local ok, roleData = pcall(function()
@@ -449,15 +631,11 @@ function findTarget(forceMurderer)
             for playerName, data in pairs(roleData) do
                 if type(data) == "table" and (data.Role == "Murderer" or data.RoleId == 1) and not data.Killed and not data.Dead then
                     local p = Players:FindFirstChild(playerName)
-                    if p and p.Character and isAlive(p) then
-                        byRole = p
-                        break
-                    end
+                    if p and p.Character then byRole = p break end
                 end
             end
         end
     end
-
     for _, player in ipairs(Players:GetPlayers()) do
         if player ~= LocalPlayer and player.Character then
             local char = player.Character
@@ -465,45 +643,40 @@ function findTarget(forceMurderer)
             if hum and hum.Health > 0 then
                 local bp = player:FindFirstChild("Backpack")
                 if (bp and bp:FindFirstChild("Knife")) or char:FindFirstChild("Knife") then
-                    byKnife = player
-                    break
+                    byKnife = player break
                 end
             end
         end
     end
-
     return byRole or byKnife
 end
 
-local cachedMurderer = nil
-getgenv().GunRunning = true
 task.spawn(function()
-    while getgenv().GunRunning do
+    while alive() do
         task.wait(Config.CacheInterval)
-        if not getgenv().GunRunning then break end
+        if not alive() then break end
         local ok, result = pcall(findTarget)
         cachedMurderer = ok and result or nil
     end
 end)
 
-local function getPing()
-    local ok, p = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
-    return ok and (p / 1000) or 0
-end
-
-local velocityCache = {}
+-- ========== GUN: prediction ==========
+-- Smoothed velocity comes from the shared tracker (per-player history), not a private cache.
 local function getSmoothedVelocity(part)
     if not Config.VelocitySmooth then return part.AssemblyLinearVelocity end
+    local root = part.Parent and part.Parent:FindFirstChild("HumanoidRootPart") or part
+    local m = MotionData[root]
+    if not m or #m.hist == 0 then return part.AssemblyLinearVelocity end
     local now = tick()
-    local key = part
-    if not velocityCache[key] then velocityCache[key] = {} end
-    local cache = velocityCache[key]
-    table.insert(cache, {v = part.AssemblyLinearVelocity, t = now})
-    while #cache > 0 and now - cache[1].t > 0.1 do table.remove(cache, 1) end
-    local avg = Vector3.zero
-    for _, e in ipairs(cache) do avg = avg + e.v end
-    if #cache > 0 then avg = avg / #cache end
-    return avg
+    local sum, n = Vector3.zero, 0
+    for i = #m.hist, 1, -1 do
+        local s = m.hist[i]
+        if now - s.t > 0.1 then break end
+        sum = sum + s.v
+        n = n + 1
+    end
+    if n == 0 then return part.AssemblyLinearVelocity end
+    return sum / n
 end
 
 local function getPredictedPosition(part)
@@ -524,417 +697,6 @@ local function getPredictedPosition(part)
     end
     return part.Position + offset
 end
-
-
--- ========== ЕДИНЫЙ ТРЕКЕР ДВИЖЕНИЯ ==========
-local MotionData = {}
-setmetatable(MotionData, { __mode = "k" })
-
-local function samplePosition(part)
-    local now = tick()
-    local m = MotionData[part]
-    if not m then
-        m = { hist = {} }
-        MotionData[part] = m
-    end
-    table.insert(m.hist, { p = part.Position, t = now })
-    while #m.hist > 0 and now - m.hist[1].t > 0.4 do
-        table.remove(m.hist, 1)
-    end
-    return m
-end
-
-local function regressVelocity(hist, now, pos, ageMin, ageMax)
-    local n, sw, st, sx, sz, stx, stz, stt = 0, 0, 0, 0, 0, 0, 0, 0
-    for i = #hist, 1, -1 do
-        local s = hist[i]
-        local age = now - s.t
-        if age > ageMax then break end
-        if age >= ageMin then
-            local t = -age
-            local x, z = s.p.X - pos.X, s.p.Z - pos.Z
-            sw = sw + 1
-            st = st + t
-            sx = sx + x
-            sz = sz + z
-            stx = stx + t * x
-            stz = stz + t * z
-            stt = stt + t * t
-            n = n + 1
-        end
-    end
-    if n < 3 then return Vector3.zero end
-    local den = sw * stt - st * st
-    if math.abs(den) < 1e-9 then return Vector3.zero end
-    return Vector3.new((sw * stx - st * sx) / den, 0, (sw * stz - st * sz) / den)
-end
-
-local function verticalVelocity(hist, now, pos, age)
-    for i = #hist, 1, -1 do
-        local s = hist[i]
-        local dt = now - s.t
-        if dt >= age then
-            return (pos.Y - s.p.Y) / dt
-        end
-    end
-    return 0
-end
-
-if getgenv().MotionTrackerConnection then
-    pcall(function() getgenv().MotionTrackerConnection:Disconnect() end)
-end
-local knifeLastPrune = tick()
-getgenv().MotionTrackerConnection = RunService.Heartbeat:Connect(function()
-    if not getgenv().GunRunning and not getgenv().Knife2Running then return end
-
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LocalPlayer and p.Character then
-            local hrp = p.Character:FindFirstChild("HumanoidRootPart")
-            if hrp then samplePosition(hrp) end
-        end
-    end
-
-    local now = tick()
-    if now - knifeLastPrune > 5 then
-        knifeLastPrune = now
-        for part in pairs(MotionData) do
-            if not part.Parent then
-                MotionData[part] = nil
-            end
-        end
-    end
-end)
-
--- ========== KNIFE PREDICTOR (исходная математика v2) ==========
-local function getKnifePredictedPos(target, originPos)
-    if not target or not target.Character then return nil end
-    local part = target.Character:FindFirstChild("HumanoidRootPart")
-    local hum = target.Character:FindFirstChildOfClass("Humanoid")
-    if not part or not hum then return nil end
-
-    local now = tick()
-    local pos = part.Position
-    local m = MotionData[part]
-    if not m or #m.hist < 3 then
-        return pos + Vector3.new(0, Config.KnifeAimHeight, 0)
-    end
-
-    local ping = Config.PingComp and getPing() * 0.5 or 0
-    local origin = originPos or pos
-
-    -- Компенсация собственной скорости
-    local myChar = LP.Character
-    if myChar and Config.PingComp then
-        local myHRP = myChar:FindFirstChild("HumanoidRootPart")
-        if myHRP then
-            local mv = myHRP.AssemblyLinearVelocity
-            origin = origin + Vector3.new(mv.X, 0, mv.Z) * ping
-        end
-    end
-
-    -- ГОРИЗОНТАЛЬ
-    local vNew = regressVelocity(m.hist, now, pos, 0, 0.08)
-    local vxz = Vector3.new(vNew.X, 0, vNew.Z)
-    if vxz.Magnitude > 24 then vxz = vxz.Unit * 24 end
-
-    local lag = Config.KnifeLagComp
-    local basePos = pos + vxz * lag
-
-    -- Время полета
-    local speed = Config.KnifeSpeed
-    local t = (basePos - origin).Magnitude / speed + ping
-    local leadScale = Config.KnifeLeadScale
-    local horiz = Vector3.zero
-    for _ = 1, 4 do
-        horiz = vxz * (t * leadScale)
-        if horiz.Magnitude > 15 then horiz = horiz.Unit * 15 end
-        t = (basePos + horiz - origin).Magnitude / speed + ping
-    end
-
-    -- ВЕРТИКАЛЬ: предсказание с учетом потолка и пола
-    local g = WS.Gravity
-    if g <= 0 then g = 196.2 end
-
-    local vy = part.AssemblyLinearVelocity.Y
-    if math.abs(vy) < 2 then
-        vy = verticalVelocity(m.hist, now, pos, 0.1)
-    end
-    vy = math.clamp(vy, -150, 150)
-
-    local airborne = (hum.FloorMaterial == Enum.Material.Air) or math.abs(vy) > 5
-    local headOff = math.clamp(Config.KnifeAimHeight, 0.8, 2.0)
-
-    -- Фильтры для лучей
-    local wf = {}
-    for _, pl in ipairs(Players:GetPlayers()) do
-        if pl.Character then table.insert(wf, pl.Character) end
-    end
-    local geo = RaycastParams.new()
-    geo.FilterType = Enum.RaycastFilterType.Exclude
-    geo.FilterDescendantsInstances = wf
-
-    -- Пол под будущей точкой
-    local groundHit = WS:Raycast(Vector3.new(basePos.X + horiz.X, pos.Y + 2, basePos.Z + horiz.Z), Vector3.new(0, -150, 0), geo)
-    local floorY = groundHit and groundHit.Position.Y or (pos.Y - 10)
-
-    -- Потолок над будущей точкой
-    local ceilHit = WS:Raycast(Vector3.new(basePos.X + horiz.X, pos.Y + 2, basePos.Z + horiz.Z), Vector3.new(0, 40, 0), geo)
-    local ceilingY = ceilHit and ceilHit.Position.Y or (pos.Y + 40)
-
-    -- Положение таза через время t
-    local predTargetY = pos.Y + vy * t - 0.5 * g * t * t
-    if predTargetY < floorY + 3 then
-        predTargetY = floorY + 3
-    end
-    if predTargetY > ceilingY - 1 then
-        predTargetY = ceilingY - 1
-    end
-
-    -- Точка шеи
-    local aimY = predTargetY + headOff
-    if aimY > ceilingY - 0.5 then
-        aimY = math.min(predTargetY, ceilingY - 0.5)
-    end
-    if aimY < floorY + 2.5 then
-        aimY = floorY + 2.5
-    end
-    if not airborne and aimY > pos.Y + headOff then
-        aimY = pos.Y + headOff
-    end
-
-    local point = Vector3.new(basePos.X + horiz.X, aimY, basePos.Z + horiz.Z)
-
-    -- СТЕНЫ
-    local blocked = false
-    local dir = point - origin
-    if dir.Magnitude > 0.5 then
-        local hit = WS:Raycast(origin, dir, geo)
-        if hit and hit.Distance < dir.Magnitude - 1 then
-            point = origin + dir.Unit * math.max(0.5, hit.Distance - 1)
-            blocked = true
-        end
-    end
-
-    -- Если стена, берем текущую шею
-    if blocked then
-        local neck = pos + Vector3.new(0, headOff, 0)
-        local dir2 = neck - origin
-        if dir2.Magnitude > 0.5 then
-            local hit2 = WS:Raycast(origin, dir2, geo)
-            if not (hit2 and hit2.Distance < dir2.Magnitude - 1) then
-                point, blocked = neck, false
-            end
-        end
-    end
-
-    return point, {
-        t = t,
-        vy = vy,
-        blocked = blocked,
-        state = airborne and "air" or "ground"
-    }
-end
-
--- Нож использует отдельный лок, а без него ищет Murderer.
-local function getKnifeTarget()
-    local target = getgenv().lockedKnifeTarget
-    if target and target.Parent and isAlive(target) and not isBlacklisted(target) then
-        return target
-    end
-
-    getgenv().lockedKnifeTarget = nil
-    target = findTarget(true)
-    if target and isAlive(target) and not isBlacklisted(target) then
-        return target
-    end
-    return nil
-end
-
--- ========== KNIFE FLICK ==========
-local cameraBusy = false
-
-local function doFlick(targetPoint)
-    if not Config.VisualFlick or cameraBusy then return end
-    cameraBusy = true
-
-    task.spawn(function()
-        local oldBehavior = UIS.MouseBehavior
-        local ok, err = pcall(function()
-            local cam = WS.CurrentCamera
-            if not cam then return end
-
-            local pxPerRad = (sensitivityPxPerRad > 0) and sensitivityPxPerRad or 400
-            local tol = math.rad(Config.AimToleranceDeg)
-            local duration = math.clamp(0.09 / math.max(Config.KnifeAimSpeed, 0.05), 0.05, 0.4)
-
-            pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.LockCenter end)
-            RS.RenderStepped:Wait()
-
-            local accumX, accumY = 0, 0
-            local elapsed = 0
-
-            while getgenv().Knife2Running do
-                local dt = math.clamp(RS.RenderStepped:Wait(), 0.0005, 0.05)
-                elapsed = elapsed + dt
-                local timeLeft = duration - elapsed
-
-                local d = targetPoint - cam.CFrame.Position
-                if d.Magnitude < 0.1 then break end
-
-                local ld = cam.CFrame:VectorToObjectSpace(d.Unit)
-                local yaw = math.atan2(ld.X, -ld.Z)
-                local pitch = math.atan2(ld.Y, math.sqrt(ld.X * ld.X + ld.Z * ld.Z))
-                local angle = math.sqrt(yaw * yaw + pitch * pitch)
-                if angle <= tol then break end
-
-                local k
-                if timeLeft <= dt then
-                    k = 1
-                else
-                    k = dt / timeLeft
-                    local progress = math.clamp(elapsed / duration, 0, 1)
-                    k = math.min(k * (1 + 0.8 * (1 - progress)), 1)
-                end
-
-                local dx = yaw * pxPerRad * k
-                local dy = -pitch * pxPerRad * k
-                local mag = math.sqrt(dx * dx + dy * dy)
-                if mag > Config.AimMaxPixels then
-                    local s = Config.AimMaxPixels / mag
-                    dx, dy = dx * s, dy * s
-                end
-
-                mousemoverel(dx, dy)
-                accumX = accumX + dx
-                accumY = accumY + dy
-                if timeLeft <= 0 then break end
-            end
-
-            if Config.KnifeAutoReturn and (accumX ~= 0 or accumY ~= 0) then
-                local delay = Config.KnifeReturnDelay / 1000
-                if delay > 0 then task.wait(delay) end
-
-                local targetX = -accumX + math.random(-Config.KnifeReturnRandomPxX, Config.KnifeReturnRandomPxX)
-                local targetY = -accumY + math.random(-Config.KnifeReturnRandomPxY, Config.KnifeReturnRandomPxY)
-                local retDuration = math.clamp(400 / math.max(Config.KnifeReturnSpeed, 3) / 60, 0.03, 2)
-                local retEnd = os.clock() + retDuration
-                local lastT = os.clock()
-                local cx, cy = 0, 0
-
-                while os.clock() < retEnd and getgenv().Knife2Running do
-                    RS.RenderStepped:Wait()
-                    local now = os.clock()
-                    local dt2 = math.clamp(now - lastT, 0.0005, 0.05)
-                    lastT = now
-                    local remX, remY = targetX - cx, targetY - cy
-                    if math.sqrt(remX * remX + remY * remY) < 0.5 then break end
-                    local a = 1 - math.exp(-dt2 * Config.KnifeReturnSpeed * 0.35)
-                    local sx = remX * a
-                    local sy = remY * a
-                    mousemoverel(sx, sy)
-                    cx = cx + sx
-                    cy = cy + sy
-                end
-
-                local fx, fy = targetX - cx, targetY - cy
-                if math.abs(fx) > 0.01 or math.abs(fy) > 0.01 then
-                    mousemoverel(fx, fy)
-                end
-            end
-        end)
-
-        pcall(function() UIS.MouseBehavior = oldBehavior end)
-        cameraBusy = false
-        if not ok then warn("[KNIFE FLICK] " .. tostring(err)) end
-    end)
-end
-
--- ========== KNIFE ESP ==========
-local espFolder = Workspace:FindFirstChild("FlickESP")
-if espFolder then
-    pcall(function() espFolder:Destroy() end)
-end
-espFolder = Instance.new("Folder")
-espFolder.Name = "FlickESP"
-espFolder.Parent = Workspace
-
-local espA = Instance.new("Part")
-espA.Name = "ESP_A"
-espA.Anchored = true
-espA.CanCollide = false
-espA.Transparency = 1
-espA.Size = Vector3.new(0.1, 0.1, 0.1)
-espA.Parent = espFolder
-
-local espB = Instance.new("Part")
-espB.Name = "ESP_B"
-espB.Anchored = true
-espB.CanCollide = false
-espB.Transparency = 1
-espB.Size = Vector3.new(0.1, 0.1, 0.1)
-espB.Parent = espFolder
-
-local attA = Instance.new("Attachment", espA)
-local attB = Instance.new("Attachment", espB)
-
-local espBeam = Instance.new("Beam")
-espBeam.Attachment0 = attA
-espBeam.Attachment1 = attB
-espBeam.Width0 = 0.1
-espBeam.Width1 = 0.1
-espBeam.Color = ColorSequence.new(Color3.fromRGB(255, 80, 80))
-espBeam.LightEmission = 1
-espBeam.FaceCamera = true
-espBeam.Enabled = false
-espBeam.Parent = espA
-
-local espMarker = Instance.new("Part")
-espMarker.Name = "ESP_Marker"
-espMarker.Anchored = true
-espMarker.CanCollide = false
-espMarker.Shape = Enum.PartType.Ball
-espMarker.Size = Vector3.new(0.5, 0.5, 0.5)
-espMarker.Material = Enum.Material.Neon
-espMarker.Color = Color3.fromRGB(255, 80, 80)
-espMarker.Transparency = 1
-espMarker.Parent = espFolder
-
-task.spawn(function()
-    while getgenv().Knife2Running do
-        RS.RenderStepped:Wait()
-        if Config.KnifeESP then
-            local target = getKnifeTarget()
-            if target and target.Character then
-                local part = target.Character:FindFirstChild("HumanoidRootPart")
-                local myChar2 = LP.Character
-                local myHRP2 = myChar2 and myChar2:FindFirstChild("HumanoidRootPart")
-                local knifeTool = myChar2 and myChar2:FindFirstChild("Knife")
-                local handle = knifeTool and knifeTool:FindFirstChild("Handle")
-                local cam = WS.CurrentCamera
-                local origin = (handle and handle.Position)
-                    or (myHRP2 and myHRP2.Position)
-                    or (cam and cam.CFrame.Position)
-                local pred = origin and getKnifePredictedPos(target, origin)
-                if part and pred then
-                    attA.WorldPosition = part.Position
-                    attB.WorldPosition = pred
-                    espMarker.Position = pred
-                    espBeam.Enabled = true
-                    espMarker.Transparency = 0.3
-                else
-                    espBeam.Enabled = false
-                    espMarker.Transparency = 1
-                end
-            else
-                espBeam.Enabled = false
-                espMarker.Transparency = 1
-            end
-        else
-            espBeam.Enabled = false
-            espMarker.Transparency = 1
-        end
-    end
-end)
 
 local function getAngularDelta(cam, targetPos)
     local camPos = cam.CFrame.Position
@@ -993,7 +755,7 @@ local function smoothReturn(accumX, accumY)
     local baseDelay = Config.ReturnDelay + math.random(0, Config.ReturnRandomDelayMs)
     if baseDelay > 0 then task.wait(baseDelay / 1000) end
 
-    -- направление и дистанция фиксированы ОДИН раз
+    -- direction and distance fixed ONCE
     local randX = math.random(-Config.ReturnRandomPxX, Config.ReturnRandomPxX)
     local randY = math.random(-Config.ReturnRandomPxY, Config.ReturnRandomPxY)
     local targetX = -accumX + randX
@@ -1001,21 +763,20 @@ local function smoothReturn(accumX, accumY)
     local dist = math.sqrt(targetX * targetX + targetY * targetY)
     if dist < 1 then return end
 
-    -- N кадров на весь возврат: ReturnSpeed 25 -> 16 кадров, 40 -> 10, 120 -> 3
+    -- N frames for the whole return: ReturnSpeed 25 -> 16 frames, 40 -> 10, 120 -> 3
     local N = math.clamp(math.floor(400 / math.max(Config.ReturnSpeed, 3)), 3, 120)
     local stepX0 = targetX / N
     local stepY0 = targetY / N
 
     local jitter = math.clamp(Config.ReturnJitter or 0.15, 0, 1)
-    local jitterPx = jitter * 0.8  -- ±0.8px шума на кадр при максимуме
+    local jitterPx = jitter * 0.8
 
     local cx, cy = 0, 0
     for i = 1, N do
-        if not getgenv().GunRunning then break end
+        if not alive() then break end
 
         local stepX, stepY
         if i == N then
-            -- последний кадр — точное закрытие, без накопленного шума
             stepX = targetX - cx
             stepY = targetY - cy
         else
@@ -1030,11 +791,9 @@ local function smoothReturn(accumX, accumY)
         mousemoverel(stepX, stepY)
         cx = cx + stepX
         cy = cy + stepY
-        RunService.RenderStepped:Wait()
+        RS.RenderStepped:Wait()
     end
 end
-
-local isFlicking = false
 
 local function aimLoop(getTargetPos)
     local cam = workspace.CurrentCamera
@@ -1049,12 +808,12 @@ local function aimLoop(getTargetPos)
     local initialAngle = math.sqrt(yaw0 * yaw0 + pitch0 * pitch0)
     if initialAngle < tolerance then return accumX, accumY, lockedTarget, true end
 
-    -- N кадров на весь флик. AimSpeed 1.0 -> 8 кадров, 0.6 -> 13, 0.3 -> 26
+    -- N frames for the whole flick. AimSpeed 1.0 -> 8 frames, 0.6 -> 13, 0.3 -> 26
     local N = math.clamp(math.floor(8 / math.max(Config.AimSpeed, 0.05)), 3, 120)
     local perFrameAngle = initialAngle / N
 
     for i = 1, N + 4 do
-        if not getgenv().GunRunning then break end
+        if not alive() then break end
 
         local fresh = getTargetPos()
         if fresh then lockedTarget = fresh end
@@ -1065,7 +824,6 @@ local function aimLoop(getTargetPos)
             return accumX, accumY, lockedTarget, true
         end
 
-        -- шаг: ровно perFrameAngle, но не больше остатка
         local stepAngle = math.min(perFrameAngle, angle)
         local scale = stepAngle / angle
 
@@ -1079,7 +837,7 @@ local function aimLoop(getTargetPos)
         mousemoverel(dx, dy)
         accumX = accumX + dx
         accumY = accumY + dy
-        RunService.RenderStepped:Wait()
+        RS.RenderStepped:Wait()
     end
 
     return accumX, accumY, lockedTarget, true
@@ -1100,17 +858,15 @@ local function scheduleUnequip()
     end)
 end
 
-function flickToMurderer()
-    if not Config.Enabled or isFlicking then return end
-    isFlicking = true
-    local murderer = findTarget() or cachedMurderer
-    if not murderer then isFlicking = false return end
+local function flickInner()
+    local murderer = cachedMurderer or findTarget()
+    if not murderer then return end
     local cam = workspace.CurrentCamera
     local char = LocalPlayer.Character
-    if not char then isFlicking = false return end
+    if not char then return end
     local hasGun = forceEquipGun()
     if hasGun then task.wait(0.05) end
-    
+
     local function getTargetPos()
         if not murderer or not murderer.Character then return nil end
         local hum = murderer.Character:FindFirstChildOfClass("Humanoid")
@@ -1119,30 +875,35 @@ function flickToMurderer()
         if not tp then return nil end
         return getPredictedPosition(tp)
     end
-    
+
     local initialPos = getTargetPos()
-    if not initialPos then isFlicking = false return end
+    if not initialPos then return end
     local remote = hasGun and findShootRemote(false) or nil
-    if hasGun and not remote then print("[CORE] No Shoot remote") isFlicking = false return end
+    if hasGun and not remote then
+        print("[CORE] No Shoot remote")
+        return
+    end
 
     if not Config.VisualFlick then
-        if not hasGun then isFlicking = false return end
-        local muzzlePos, muzzleSource = getMuzzlePosition(initialPos)
-        if not muzzlePos then isFlicking = false return end
+        if not hasGun then return end
+        local muzzlePos = getMuzzlePosition(initialPos)
+        if not muzzlePos then return end
         local freshTarget = getTargetPos() or initialPos
         freshTarget = adjustTargetForEnvironment(muzzlePos, freshTarget, murderer.Character)
         freshTarget = applySelfVelocityComp(freshTarget)
         local muzzleFinal = getMuzzlePosition(freshTarget) or muzzlePos
         local A_1 = CFrame.lookAt(muzzleFinal, freshTarget)
         local A_2 = CFrame.new(freshTarget)
-        if Config.AutoShoot then pcall(function() remote:FireServer(A_1, A_2) end) end
-        isFlicking = false
+        if Config.AutoShoot then fireShoot(remote, A_1, A_2) end
         return
     end
 
     if not sensitivityMeasured then calibrateSensitivity() end
     local accumX, accumY, lockedTarget, converged = aimLoop(getTargetPos)
-    if not converged or not lockedTarget then smoothReturn(accumX, accumY) isFlicking = false return end
+    if not converged or not lockedTarget then
+        smoothReturn(accumX, accumY)
+        return
+    end
     local freshTarget = getTargetPos() or lockedTarget
     freshTarget = adjustTargetForEnvironment(cam.CFrame.Position, freshTarget, murderer.Character)
     freshTarget = applySelfVelocityComp(freshTarget)
@@ -1155,22 +916,31 @@ function flickToMurderer()
         mousemoverel(sdx, sdy)
         accumX = accumX + sdx
         accumY = accumY + sdy
-        RunService.RenderStepped:Wait()
+        RS.RenderStepped:Wait()
     end
     if hasGun and remote then
         local muzzlePos = getMuzzlePosition(freshTarget)
         if not muzzlePos then muzzlePos = cam.CFrame.Position end
         local A_1 = CFrame.lookAt(muzzlePos, freshTarget)
         local A_2 = CFrame.new(freshTarget)
-        if Config.AutoShoot then pcall(function() remote:FireServer(A_1, A_2) end) end
+        if Config.AutoShoot then fireShoot(remote, A_1, A_2) end
         scheduleUnequip()
     end
     smoothReturn(accumX, accumY)
-    isFlicking = false
 end
 
-function testFire()
-    local murderer = findTarget() or cachedMurderer
+local function flickToMurderer()
+    if not Config.Enabled or isFlicking or cameraBusy then return end
+    isFlicking = true
+    cameraBusy = true
+    local ok, err = pcall(flickInner)
+    isFlicking = false
+    cameraBusy = false
+    if not ok then warn("[CORE] FLICK: " .. tostring(err)) end
+end
+
+local function testFire()
+    local murderer = cachedMurderer or findTarget()
     if not murderer or not murderer.Character then print("[CORE] TEST: No murderer") return end
     local char = LocalPlayer.Character
     if not char then return end
@@ -1186,25 +956,15 @@ function testFire()
     local A_1 = CFrame.lookAt(muzzlePos, targetPos)
     local A_2 = CFrame.new(targetPos)
     print(string.format("[CORE] TEST FIRE: origin=(%.1f,%.1f,%.1f) from=%s", muzzlePos.X, muzzlePos.Y, muzzlePos.Z, muzzleSource))
-    pcall(function() remote:FireServer(A_1, A_2) end)
+    fireShoot(remote, A_1, A_2)
     scheduleUnequip()
 end
-local function lockToggle(isKnife)
-    local currentTarget
-    if isKnife then
-        currentTarget = getgenv().lockedKnifeTarget
-    else
-        currentTarget = getgenv().lockedGunTarget
-    end
 
-    if currentTarget then
-        if isKnife then
-            print("[KNIFE] LOCK: снят (" .. currentTarget.Name .. ")")
-            getgenv().lockedKnifeTarget = nil
-        else
-            print("[CORE] LOCK: снят (" .. currentTarget.Name .. ")")
-            getgenv().lockedGunTarget = nil
-        end
+-- ========== GUN LOCK (Q) -> lockedGunTarget ==========
+local function lockToggle()
+    if lockedGunTarget then
+        print("[CORE] LOCK: released (" .. lockedGunTarget.Name .. ")")
+        lockedGunTarget = nil
         return
     end
 
@@ -1213,20 +973,15 @@ local function lockToggle(isKnife)
     local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
     if not cam or not myHRP then return end
 
-    local mouse = UserInputService:GetMouseLocation()
-    local radius = isKnife and (Config.KnifeFovRadius or 250) or (Config.LockRadius or 180)
-    local maxDist = isKnife and (Config.KnifeMaxDistance or 70) or (Config.LockMaxDist or 200)
+    local mouse = UIS:GetMouseLocation()
+    local radius = Config.LockRadius or 180
+    local maxDist = Config.LockMaxDist or 200
 
-    local filter = {}
-    for _, pl in ipairs(Players:GetPlayers()) do
-        if pl.Character then
-            table.insert(filter, pl.Character)
-        end
-    end
+    local filter = buildCharFilter()
 
     local best, bestPix = nil, math.huge
     for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LocalPlayer and p.Character and isAlive(p) and (not isKnife or not isBlacklisted(p)) then
+        if p ~= LocalPlayer and p.Character and isAlive(p) then
             local part = p.Character:FindFirstChild("HumanoidRootPart")
             if part and getTargetDistance(p) <= maxDist then
                 local sp, onScreen = cam:WorldToScreenPoint(part.Position)
@@ -1236,8 +991,7 @@ local function lockToggle(isKnife)
                         local rp = RaycastParams.new()
                         rp.FilterType = Enum.RaycastFilterType.Exclude
                         rp.FilterDescendantsInstances = filter
-                        if (isKnife and not Config.KnifeWallCheck)
-                            or not Workspace:Raycast(myHRP.Position, part.Position - myHRP.Position, rp) then
+                        if not Workspace:Raycast(myHRP.Position, part.Position - myHRP.Position, rp) then
                             bestPix = pix
                             best = p
                         end
@@ -1248,27 +1002,612 @@ local function lockToggle(isKnife)
     end
 
     if best then
-        if isKnife then
-            getgenv().lockedKnifeTarget = best
-            print("[KNIFE] LOCK: " .. best.Name)
-            notify("Knife lock: " .. best.Name, 2)
-        else
-            getgenv().lockedGunTarget = best
-            print("[CORE] LOCK: " .. best.Name)
-            notify("Gun lock: " .. best.Name, 2)
-        end
+        lockedGunTarget = best
+        print("[CORE] LOCK: " .. best.Name)
+        notify("Gun lock: " .. best.Name, 2)
     else
-        notify(isKnife and "Knife lock: рядом с курсором никого" or "Gun lock: рядом с курсором никого", 2)
+        notify("Gun lock: nobody near the cursor", 2)
     end
 end
 
-local function saveBlacklist()
-    if writefile then
-        local ok, json = pcall(function() return HttpService:JSONEncode(Config.Blacklist) end)
-        if ok and json then pcall(function() writefile(FOLDER .. "/blacklist.json", json) end) end
+-- ========== KNIFE: wall check (Workspace:Raycast line of sight) ==========
+-- true when something solid lies between `from` and `to` (bodies ignored).
+local function segmentBlocked(from, to, params)
+    local d = to - from
+    local mag = d.Magnitude
+    if mag < 0.5 then return false, nil end
+    local hit = WS:Raycast(from, d, params)
+    if hit and hit.Distance < mag - 1 then return true, hit end
+    return false, nil
+end
+
+-- A target is visible if its root OR its neck point has a clear line from `from`.
+local function knifeCanSee(from, part, params)
+    local pos = part.Position
+    local head = pos + Vector3.new(0, math.clamp(Config.KnifeAimHeight, 0.8, 2.0), 0)
+    if not segmentBlocked(from, pos, params) then return true end
+    if not segmentBlocked(from, head, params) then return true end
+    return false
+end
+
+-- Applies KnifeWallCheck to the final aim point.
+-- returns point, blocked, skip
+local function resolveKnifeWalls(origin, point, pos, headOff)
+    if not Config.KnifeWallCheck then return point, false, false end
+    local params = makeRayParams(true)
+    local isBlocked, hit = segmentBlocked(origin, point, params)
+    if not isBlocked then return point, false, false end
+    -- predicted point is behind a wall: is the target's current neck visible?
+    local neck = pos + Vector3.new(0, headOff, 0)
+    if not segmentBlocked(origin, neck, params) then return neck, false, false end
+    if Config.KnifeWallSkip then return point, true, true end
+    -- aim just before the wall
+    local dir = point - origin
+    return origin + dir.Unit * math.max(0.5, hit.Distance - 1), true, false
+end
+
+-- ========== KNIFE: prediction ==========
+local function getKnifePredictedPos(target, originPos)
+    if not target or not target.Character then return nil end
+    local part = target.Character:FindFirstChild("HumanoidRootPart")
+    local hum = target.Character:FindFirstChildOfClass("Humanoid")
+    if not part or not hum then return nil end
+
+    local now = tick()
+    local pos = part.Position
+    local myChar = LocalPlayer.Character
+    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local headOff = math.clamp(Config.KnifeAimHeight, 0.8, 2.0)
+    local ping = Config.KnifePingComp and getPing() * 0.5 or 0
+    local origin = originPos or (myHRP and myHRP.Position) or pos
+
+    local m = MotionData[part]
+    if not m or #m.hist < 3 then
+        local point = pos + Vector3.new(0, headOff, 0)
+        local p2, blocked, skip = resolveKnifeWalls(origin, point, pos, headOff)
+        if skip then return nil, { blocked = true, skipped = true } end
+        return p2, { t = 0, vy = 0, blocked = blocked, state = "ground" }
+    end
+
+    -- own velocity compensation
+    if myHRP and Config.KnifePingComp then
+        local mv = myHRP.AssemblyLinearVelocity
+        origin = origin + Vector3.new(mv.X, 0, mv.Z) * ping
+    end
+
+    -- 1. HORIZONTAL
+    local vNew = regressVelocity(m.hist, now, pos, 0, 0.08)
+    local vxz = Vector3.new(vNew.X, 0, vNew.Z)
+    if vxz.Magnitude > 24 then vxz = vxz.Unit * 24 end
+
+    local lag = Config.KnifeLagComp
+    local basePos = pos + vxz * lag
+
+    local speed = Config.KnifeSpeed
+    local t = (basePos - origin).Magnitude / speed + ping
+    local leadScale = Config.KnifeLeadScale
+    local horiz = Vector3.zero
+    for _ = 1, 4 do
+        horiz = vxz * (t * leadScale)
+        if horiz.Magnitude > 15 then horiz = horiz.Unit * 15 end
+        t = (basePos + horiz - origin).Magnitude / speed + ping
+    end
+
+    -- 2. VERTICAL (floor / ceiling aware)
+    local g = WS.Gravity
+    if g <= 0 then g = 196.2 end
+
+    local vy = part.AssemblyLinearVelocity.Y
+    if math.abs(vy) < 2 then
+        vy = verticalVelocity(m.hist, now, pos, 0.1)
+    end
+    vy = math.clamp(vy, -150, 150)
+
+    local airborne = (hum.FloorMaterial == Enum.Material.Air) or math.abs(vy) > 5
+
+    local geo = makeRayParams(false)
+
+    local groundHit = WS:Raycast(Vector3.new(basePos.X + horiz.X, pos.Y + 2, basePos.Z + horiz.Z), Vector3.new(0, -150, 0), geo)
+    local floorY = groundHit and groundHit.Position.Y or (pos.Y - 10)
+
+    local ceilHit = WS:Raycast(Vector3.new(basePos.X + horiz.X, pos.Y + 2, basePos.Z + horiz.Z), Vector3.new(0, 40, 0), geo)
+    local ceilingY = ceilHit and ceilHit.Position.Y or (pos.Y + 40)
+
+    local predTargetY = pos.Y + vy * t - 0.5 * g * t * t
+
+    if predTargetY < floorY + 3 then
+        predTargetY = floorY + 3
+    end
+    if predTargetY > ceilingY - 1 then
+        predTargetY = ceilingY - 1
+    end
+
+    local aimY = predTargetY + headOff
+
+    if aimY > ceilingY - 0.5 then
+        aimY = math.min(predTargetY, ceilingY - 0.5)
+    end
+    if aimY < floorY + 2.5 then
+        aimY = floorY + 2.5
+    end
+    if not airborne and aimY > pos.Y + headOff then
+        aimY = pos.Y + headOff
+    end
+
+    local point = Vector3.new(basePos.X + horiz.X, aimY, basePos.Z + horiz.Z)
+
+    -- 3. WALLS (only when KnifeWallCheck is on)
+    local resolved, blocked, skip = resolveKnifeWalls(origin, point, pos, headOff)
+    if skip then return nil, { blocked = true, skipped = true } end
+
+    return resolved, {
+        t = t,
+        vy = vy,
+        blocked = blocked,
+        state = airborne and "air" or "ground"
+    }
+end
+
+-- ========== KNIFE: target selection ==========
+local function getKnifeTarget()
+    local myChar = LocalPlayer.Character
+    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myHRP then return nil end
+
+    local cam = WS.CurrentCamera
+    if not cam then return nil end
+
+    -- Knife lock (N) beats every mode. Dead / gone / too far: released.
+    if lockedKnifeTarget then
+        local lp = lockedKnifeTarget
+        local keep = false
+        if lp.Parent and isAlive(lp) and not isBlacklisted(lp) then
+            local lhrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+            if lhrp and (lhrp.Position - myHRP.Position).Magnitude <= (Config.KnifeLockMaxDist or 200) then
+                keep = true
+            end
+        end
+        if keep then return lp end
+        print("[KNIFE] LOCK: target lost, back to mode")
+        lockedKnifeTarget = nil
+    end
+
+    local mode = Config.KnifeTargetMode or "Self: 360"
+
+    if mode == "Custom" then
+        if Config.KnifeCustomName and Config.KnifeCustomName ~= "" then
+            local p = Players:FindFirstChild(Config.KnifeCustomName)
+            if p and p ~= LocalPlayer and isAlive(p) and not isBlacklisted(p) then return p end
+        end
+        return nil
+    end
+
+    local isCursor = mode:sub(1, 6) == "Cursor"
+    local needScreen = (mode == "Cursor: Screen") or (mode == "Self: Screen")
+    local needFov = (mode == "Cursor: FOV")
+    local mouse = UIS:GetMouseLocation()
+    local fovR = Config.KnifeFovRadius or 250
+
+    local losParams = Config.KnifeWallCheck and makeRayParams(true) or nil
+
+    local candidates = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character and isAlive(p) and not isBlacklisted(p) then
+            local part = p.Character:FindFirstChild("HumanoidRootPart")
+            if part then
+                local dist = (part.Position - myHRP.Position).Magnitude
+                if dist <= Config.KnifeMaxDistance then
+                    local sp, onScreen = cam:WorldToScreenPoint(part.Position)
+                    local pix = math.sqrt((sp.X - mouse.X) ^ 2 + (sp.Y - mouse.Y) ^ 2)
+                    local pass = true
+                    if needScreen and not onScreen then pass = false end
+                    if needFov and (not onScreen or pix > fovR) then pass = false end
+                    if pass and losParams then
+                        if not knifeCanSee(myHRP.Position, part, losParams) then
+                            pass = false
+                        end
+                    end
+                    if pass then
+                        candidates[#candidates + 1] = { player = p, pix = pix, world = dist }
+                    end
+                end
+            end
+        end
+    end
+    if #candidates == 0 then return nil end
+
+    if isCursor then
+        local minPix = math.huge
+        for _, c in ipairs(candidates) do
+            if c.pix < minPix then minPix = c.pix end
+        end
+        local best, bestWorld = nil, math.huge
+        for _, c in ipairs(candidates) do
+            if c.pix <= minPix + 40 and c.world < bestWorld then
+                bestWorld, best = c.world, c.player
+            end
+        end
+        return best
+    end
+
+    local best, bestWorld = nil, math.huge
+    for _, c in ipairs(candidates) do
+        if c.world < bestWorld then bestWorld, best = c.world, c.player end
+    end
+    return best
+end
+
+-- ========== KNIFE LOCK (N) -> lockedKnifeTarget ==========
+local function knifeLockToggle()
+    if lockedKnifeTarget then
+        local nm = lockedKnifeTarget.Name
+        lockedKnifeTarget = nil
+        print("[KNIFE] LOCK: released (" .. nm .. ")")
+        notify("Knife lock off", 2)
+        return
+    end
+
+    local cam = Workspace.CurrentCamera
+    local myChar = LocalPlayer.Character
+    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not cam or not myHRP then return end
+
+    local mouse = UIS:GetMouseLocation()
+    local radius = Config.KnifeLockRadius or 180
+    local maxDist = Config.KnifeLockMaxDist or 200
+    local losParams = Config.KnifeWallCheck and makeRayParams(true) or nil
+
+    local best, bestPix = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character and isAlive(p) and not isBlacklisted(p) then
+            local part = p.Character:FindFirstChild("HumanoidRootPart")
+            if part and (part.Position - myHRP.Position).Magnitude <= maxDist then
+                local sp, onScreen = cam:WorldToScreenPoint(part.Position)
+                if onScreen then
+                    local pix = math.sqrt((sp.X - mouse.X) ^ 2 + (sp.Y - mouse.Y) ^ 2)
+                    if pix <= radius and pix < bestPix then
+                        if not losParams or knifeCanSee(myHRP.Position, part, losParams) then
+                            bestPix = pix
+                            best = p
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if best then
+        lockedKnifeTarget = best
+        print("[KNIFE] LOCK: " .. best.Name)
+        notify("Knife lock: " .. best.Name, 2)
+    else
+        notify("Knife lock: nobody near the cursor", 2)
     end
 end
 
+-- ========== KNIFE: camera flick ==========
+local function doFlick(targetPoint)
+    if not Config.KnifeVisualFlick then return end
+    if cameraBusy then return end
+    cameraBusy = true
+
+    task.spawn(function()
+        local oldBehavior = UIS.MouseBehavior
+        local ok, err = pcall(function()
+            local cam = WS.CurrentCamera
+            if not cam then return end
+
+            local pxPerRad = Config.KnifeSensitivityPxPerRad
+            local tol = math.rad(Config.KnifeAimToleranceDeg)
+
+            -- duration in seconds, not frames
+            local duration = math.clamp(0.09 / math.max(Config.KnifeAimSpeed, 0.05), 0.05, 0.4)
+
+            pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.LockCenter end)
+            RS.RenderStepped:Wait()
+
+            local accumX, accumY = 0, 0
+            local elapsed = 0
+
+            while alive() do
+                local dt = math.clamp(RS.RenderStepped:Wait(), 0.0005, 0.05)
+                elapsed = elapsed + dt
+                local timeLeft = duration - elapsed
+
+                local d = targetPoint - cam.CFrame.Position
+                if d.Magnitude < 0.1 then break end
+
+                local ld = cam.CFrame:VectorToObjectSpace(d.Unit)
+                local yaw = math.atan2(ld.X, -ld.Z)
+                local pitch = math.atan2(ld.Y, math.sqrt(ld.X * ld.X + ld.Z * ld.Z))
+                local angle = math.sqrt(yaw * yaw + pitch * pitch)
+                if angle <= tol then break end
+
+                local k
+                if timeLeft <= dt then
+                    k = 1
+                else
+                    k = dt / timeLeft
+                    local progress = math.clamp(elapsed / duration, 0, 1)
+                    k = math.min(k * (1 + 0.8 * (1 - progress)), 1)
+                end
+
+                local dx = yaw * pxPerRad * k
+                local dy = -pitch * pxPerRad * k
+                local mag = math.sqrt(dx * dx + dy * dy)
+                if mag > Config.KnifeAimMaxPixels then
+                    local s = Config.KnifeAimMaxPixels / mag
+                    dx, dy = dx * s, dy * s
+                end
+
+                mousemoverel(dx, dy)
+                accumX = accumX + dx
+                accumY = accumY + dy
+
+                if timeLeft <= 0 then break end
+            end
+
+            -- camera return (KnifeAutoReturn = false: camera stays where the flick left it)
+            if Config.KnifeAutoReturn and (accumX ~= 0 or accumY ~= 0) then
+                local delay = (Config.KnifeReturnDelay + math.random(0, math.max(0, math.floor(Config.KnifeReturnRandomDelayMs)))) / 1000
+                if delay > 0 then task.wait(delay) end
+
+                local rpx = math.max(0, math.floor(Config.KnifeReturnRandomPxX))
+                local rpy = math.max(0, math.floor(Config.KnifeReturnRandomPxY))
+                local targetX = -accumX + math.random(-rpx, rpx)
+                local targetY = -accumY + math.random(-rpy, rpy)
+
+                local jitterPx = math.clamp(Config.KnifeReturnJitter or 0, 0, 1) * 0.8
+
+                local retDuration = math.clamp(400 / math.max(Config.KnifeReturnSpeed, 3) / 60, 0.03, 2)
+                local retEnd = os.clock() + retDuration
+                local lastT = os.clock()
+                local cx, cy = 0, 0
+
+                while os.clock() < retEnd and alive() do
+                    RS.RenderStepped:Wait()
+                    local now = os.clock()
+                    local dt2 = math.clamp(now - lastT, 0.0005, 0.05)
+                    lastT = now
+                    local remX, remY = targetX - cx, targetY - cy
+                    if math.sqrt(remX * remX + remY * remY) < 0.5 then break end
+                    local a = 1 - math.exp(-dt2 * Config.KnifeReturnSpeed * 0.35)
+                    local sx = remX * a
+                    local sy = remY * a
+                    if jitterPx > 0.01 then
+                        sx = sx + (math.random() * 2 - 1) * jitterPx
+                        sy = sy + (math.random() * 2 - 1) * jitterPx
+                    end
+                    mousemoverel(sx, sy)
+                    cx = cx + sx
+                    cy = cy + sy
+                end
+
+                -- close the remainder exactly
+                local fx, fy = targetX - cx, targetY - cy
+                if math.abs(fx) > 0.01 or math.abs(fy) > 0.01 then
+                    mousemoverel(fx, fy)
+                end
+            end
+        end)
+
+        pcall(function() UIS.MouseBehavior = oldBehavior end)
+        cameraBusy = false
+        if not ok then warn("[KNIFE FLICK] " .. tostring(err)) end
+    end)
+end
+
+-- ========== SINGLE REMOTE DISPATCHER (KnifeThrown + Shoot) ==========
+-- Called from the one namecall hook. Receives the packed args, returns the
+-- (possibly rewritten) args table, or nil to let the original call through.
+local function dispatchRemote(name, args)
+    if not alive() then return nil end
+
+    if name == "KnifeThrown" then
+        if not Config.KnifeEnabled then return nil end
+        local target = getKnifeTarget()
+        if not target or not target.Character then return nil end
+
+        local originPos = typeof(args[1]) == "CFrame" and args[1].Position or nil
+        local predPos = getKnifePredictedPos(target, originPos)
+        if not predPos then return nil end
+
+        if typeof(args[1]) == "CFrame" then
+            args[1] = CFrame.lookAt(args[1].Position, predPos)
+        end
+        if typeof(args[2]) == "CFrame" then
+            args[2] = CFrame.new(predPos)
+        elseif typeof(args[2]) == "Vector3" then
+            args[2] = predPos
+        end
+
+        task.spawn(doFlick, predPos)
+        return args
+    end
+
+    if name == "Shoot" then
+        if internalFire or not Config.SilentAim then return nil end
+        -- no findTarget() here: it yields (InvokeServer) and this runs inside the hook
+        local murderer = cachedMurderer
+        if lockedGunTarget and lockedGunTarget.Parent and isAlive(lockedGunTarget) then
+            murderer = lockedGunTarget
+        end
+        if not murderer or not murderer.Character then return nil end
+        local hum = murderer.Character:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return nil end
+        local tp = murderer.Character:FindFirstChild(Config.TargetPart) or murderer.Character:FindFirstChild("HumanoidRootPart")
+        if not tp then return nil end
+        local pred = getPredictedPosition(tp)
+        if not pred then return nil end
+
+        local origin
+        if typeof(args[1]) == "CFrame" then
+            origin = args[1].Position
+        else
+            origin = getMuzzlePosition(pred)
+        end
+        if not origin then origin = Workspace.CurrentCamera.CFrame.Position end
+
+        pred = adjustTargetForEnvironment(origin, pred, murderer.Character)
+        pred = applySelfVelocityComp(pred)
+
+        args[1] = CFrame.lookAt(origin, pred)
+        args[2] = CFrame.new(pred)
+        return args
+    end
+
+    return nil
+end
+genv.HubDispatch = dispatchRemote
+
+-- ========== THE ONE HOOK ==========
+local function installNamecallHook()
+    if genv.HubNamecallInstalled then
+        print("[CORE] Dispatcher already installed, reusing the existing hook.")
+        return
+    end
+
+    local wrap = newcclosure or function(f) return f end
+    local snm = setnamecallmethod
+    local oldNamecall
+
+    local function hookFn(self, ...)
+        local method = getnamecallmethod()
+        if method == "FireServer" and typeof(self) == "Instance" then
+            local nm = self.Name
+            if nm == "KnifeThrown" or nm == "Shoot" then
+                local dispatch = genv.HubDispatch
+                if dispatch and not (checkcaller and checkcaller()) then
+                    local ok, newArgs = pcall(dispatch, nm, table.pack(...))
+                    -- nested calls above clobbered the namecall method: restore it
+                    if snm then snm("FireServer") end
+                    if ok and newArgs then
+                        return oldNamecall(self, table.unpack(newArgs, 1, newArgs.n))
+                    end
+                end
+            end
+        end
+        return oldNamecall(self, ...)
+    end
+
+    local installed = false
+    if hookmetamethod then
+        local ok = pcall(function()
+            oldNamecall = hookmetamethod(game, "__namecall", wrap(hookFn))
+        end)
+        installed = ok and oldNamecall ~= nil
+    end
+    if not installed and getrawmetatable then
+        local ok = pcall(function()
+            local mt = getrawmetatable(game)
+            oldNamecall = mt.__namecall
+            if setreadonly then setreadonly(mt, false) elseif make_writeable then make_writeable(mt) end
+            mt.__namecall = wrap(hookFn)
+            if setreadonly then setreadonly(mt, true) elseif make_readonly then make_readonly(mt) end
+        end)
+        installed = ok
+    end
+
+    if installed then
+        genv.HubNamecallInstalled = true
+        print("[CORE] Dispatcher installed (single hook: KnifeThrown + Shoot)")
+    else
+        warn("[CORE] Could not install the namecall hook: knife redirect + silent aim unavailable")
+    end
+end
+
+installNamecallHook()
+
+-- ========== KNIFE ESP MARKER ==========
+do
+    local old = WS:FindFirstChild("FlickESP")
+    if old then old:Destroy() end
+
+    local espFolder = Instance.new("Folder")
+    espFolder.Name = "FlickESP"
+    espFolder.Parent = WS
+
+    local espA = Instance.new("Part")
+    espA.Name = "ESP_A"
+    espA.Anchored = true
+    espA.CanCollide = false
+    espA.Transparency = 1
+    espA.Size = Vector3.new(0.1, 0.1, 0.1)
+    espA.Parent = espFolder
+
+    local espB = Instance.new("Part")
+    espB.Name = "ESP_B"
+    espB.Anchored = true
+    espB.CanCollide = false
+    espB.Transparency = 1
+    espB.Size = Vector3.new(0.1, 0.1, 0.1)
+    espB.Parent = espFolder
+
+    local attA = Instance.new("Attachment", espA)
+    local attB = Instance.new("Attachment", espB)
+
+    local espBeam = Instance.new("Beam")
+    espBeam.Attachment0 = attA
+    espBeam.Attachment1 = attB
+    espBeam.Width0 = 0.1
+    espBeam.Width1 = 0.1
+    espBeam.Color = ColorSequence.new(Color3.fromRGB(255, 80, 80))
+    espBeam.LightEmission = 1
+    espBeam.FaceCamera = true
+    espBeam.Enabled = false
+    espBeam.Parent = espA
+
+    local espMarker = Instance.new("Part")
+    espMarker.Name = "ESP_Marker"
+    espMarker.Anchored = true
+    espMarker.CanCollide = false
+    espMarker.Shape = Enum.PartType.Ball
+    espMarker.Size = Vector3.new(0.5, 0.5, 0.5)
+    espMarker.Material = Enum.Material.Neon
+    espMarker.Color = Color3.fromRGB(255, 80, 80)
+    espMarker.Transparency = 1
+    espMarker.Parent = espFolder
+
+    task.spawn(function()
+        while alive() do
+            RS.RenderStepped:Wait()
+            if not alive() then break end
+            if Config.KnifeESP then
+                local target = getKnifeTarget()
+                if target and target.Character then
+                    local part = target.Character:FindFirstChild("HumanoidRootPart")
+                    -- same origin as the hook: knife handle, else own HRP
+                    local myChar2 = LocalPlayer.Character
+                    local myHRP2 = myChar2 and myChar2:FindFirstChild("HumanoidRootPart")
+                    local knifeTool = myChar2 and myChar2:FindFirstChild("Knife")
+                    local handle = knifeTool and knifeTool:FindFirstChild("Handle")
+                    local origin = (handle and handle.Position)
+                        or (myHRP2 and myHRP2.Position)
+                        or WS.CurrentCamera.CFrame.Position
+                    local pred = getKnifePredictedPos(target, origin)
+                    if part and pred then
+                        attA.WorldPosition = part.Position
+                        attB.WorldPosition = pred
+                        espMarker.Position = pred
+                        espBeam.Enabled = true
+                        espMarker.Transparency = 0.3
+                    else
+                        espBeam.Enabled = false
+                        espMarker.Transparency = 1
+                    end
+                else
+                    espBeam.Enabled = false
+                    espMarker.Transparency = 1
+                end
+            else
+                espBeam.Enabled = false
+                espMarker.Transparency = 1
+            end
+        end
+    end)
+end
+
+-- ========== BLACKLIST WINDOW ==========
 local function openBlacklist()
     local sg = getSafeParent():FindFirstChild("Flick_Blacklist")
     if sg then sg:Destroy() end
@@ -1296,7 +1635,7 @@ local function openBlacklist()
     title.Size = UDim2.new(1, -80, 0, 40)
     title.Position = UDim2.fromOffset(14, 0)
     title.BackgroundTransparency = 1
-    title.Text = "BLACKLIST (KNIFE ONLY)"
+    title.Text = "BLACKLIST (KNIFE + GUN RANDOM)"
     title.Font = Enum.Font.GothamBold
     title.TextSize = 13
     title.TextColor3 = Color3.new(1, 1, 1)
@@ -1396,237 +1735,466 @@ local function openBlacklist()
     buildList()
 end
 
-
--- ========== ЕДИНЫЙ DISPATCHER ДЛЯ GUN И KNIFE ==========
-getgenv().Knife2Handler = function(self, oldNamecall, method, ...)
-    if method ~= "FireServer" or typeof(self) ~= "Instance" then
-        return false
-    end
-
-    local args = {...}
-
-    if self.Name == "KnifeThrown" and Config.KnifeEnabled then
-        if getgenv().Knife2Busy then return false end
-        getgenv().Knife2Busy = true
-
-        local ok, target, predPos = pcall(function()
-            local target = getKnifeTarget()
-            if not target or not target.Character then return nil, nil end
-            local originPos = typeof(args[1]) == "CFrame" and args[1].Position or nil
-            local predPos = getKnifePredictedPos(target, originPos)
-            return target, predPos
-        end)
-
-        getgenv().Knife2Busy = false
-        if not ok or not target or not predPos then return false end
-
-        if typeof(args[1]) == "CFrame" then
-            args[1] = CFrame.lookAt(args[1].Position, predPos)
+-- ========== GUN: custom target list window ==========
+local function openTargetList()
+    local sg = getSafeParent():FindFirstChild("Flick_TargetList")
+    if sg then sg:Destroy() end
+    sg = Instance.new("ScreenGui")
+    sg.Name = "Flick_TargetList"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 1000
+    sg.Parent = getSafeParent()
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.fromOffset(320, 420)
+    frame.Position = UDim2.new(0.5, -160, 0.5, -210)
+    frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+    frame.BorderSizePixel = 0
+    frame.Parent = sg
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+    local st = Instance.new("UIStroke", frame)
+    st.Color = Color3.fromRGB(80, 80, 90); st.Transparency = 0.4
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -80, 0, 40)
+    title.Position = UDim2.fromOffset(14, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "TARGETS"
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 14
+    title.TextColor3 = Color3.new(1, 1, 1)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.fromOffset(26, 26)
+    close.Position = UDim2.new(1, -36, 0, 7)
+    close.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+    close.AutoButtonColor = false
+    close.Text = "×"
+    close.Font = Enum.Font.GothamBold
+    close.TextSize = 15
+    close.TextColor3 = Color3.new(1, 1, 1)
+    close.BorderSizePixel = 0
+    close.Parent = frame
+    Instance.new("UICorner", close).CornerRadius = UDim.new(0, 6)
+    close.MouseButton1Click:Connect(function() sg:Destroy() end)
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -16, 1, -50)
+    scroll.Position = UDim2.fromOffset(8, 42)
+    scroll.BackgroundTransparency = 1
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 3
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.CanvasSize = UDim2.new()
+    scroll.Parent = frame
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4)
+    layout.Parent = scroll
+    local function buildList()
+        for _, c in ipairs(scroll:GetChildren()) do
+            if c:IsA("TextButton") then c:Destroy() end
         end
-        if typeof(args[2]) == "CFrame" then
-            args[2] = CFrame.new(predPos)
-        elseif typeof(args[2]) == "Vector3" then
-            args[2] = predPos
-        end
-
-        task.spawn(function() doFlick(predPos) end)
-        return true, oldNamecall(self, unpack(args))
-    end
-
-    if self.Name == "Shoot" and Config.Enabled then
-        local ok, target, predPos, muzzlePos = pcall(function()
-            local target = getgenv().lockedGunTarget
-            if not target or not target.Parent or not isAlive(target) then
-                getgenv().lockedGunTarget = nil
-                target = findTarget()
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer then
+                local dist = getTargetDistance(player)
+                local isNear = dist <= Config.RandomMaxDistance
+                local isLive = isAlive(player)
+                local chosen = (player.Name == Config.CustomTargetName)
+                local row = Instance.new("TextButton")
+                row.Size = UDim2.new(1, 0, 0, 64)
+                row.BackgroundColor3 = chosen and Color3.fromRGB(40, 60, 90) or Color3.fromRGB(28, 28, 34)
+                row.BackgroundTransparency = isNear and 0 or 0.55
+                row.AutoButtonColor = false
+                row.Text = ""
+                row.BorderSizePixel = 0
+                row.Parent = scroll
+                Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+                local avatar = Instance.new("ImageLabel")
+                avatar.Size = UDim2.fromOffset(40, 56)
+                avatar.Position = UDim2.fromOffset(4, 4)
+                avatar.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+                avatar.BorderSizePixel = 0
+                avatar.Image = string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", player.UserId)
+                avatar.ImageTransparency = isNear and 0 or 0.4
+                avatar.Parent = row
+                Instance.new("UICorner", avatar).CornerRadius = UDim.new(1, 0)
+                local label = Instance.new("TextLabel")
+                label.Size = UDim2.new(1, -66, 1, 0)
+                label.Position = UDim2.fromOffset(64, 0)
+                label.BackgroundTransparency = 1
+                label.Text = string.format("%s  ·  %s", player.Name, isNear and "NEAR" or "FAR")
+                label.Font = isNear and Enum.Font.GothamBold or Enum.Font.Gotham
+                label.TextSize = 12
+                label.TextColor3 = isNear and Color3.fromRGB(235, 235, 245) or Color3.fromRGB(140, 140, 150)
+                label.TextXAlignment = Enum.TextXAlignment.Left
+                label.Parent = row
+                row.MouseButton1Click:Connect(function()
+                    if not isLive then return end
+                    Config.CustomTargetName = player.Name
+                    Config.TargetMode = "Custom"
+                    saveConfig()
+                    notify("Target: " .. player.Name, 2)
+                    sg:Destroy()
+                end)
             end
-            if not target or not target.Character then return nil, nil, nil end
-
-            local part = target.Character:FindFirstChild(Config.TargetPart)
-                or target.Character:FindFirstChild("HumanoidRootPart")
-            if not part then return nil, nil, nil end
-
-            local predPos = getPredictedPosition(part)
-            local muzzlePos = typeof(args[1]) == "CFrame" and args[1].Position or nil
-            if not muzzlePos then
-                muzzlePos = getMuzzlePosition(predPos)
-            end
-            if not muzzlePos then
-                local cam = Workspace.CurrentCamera
-                muzzlePos = cam and cam.CFrame.Position
-            end
-            if not muzzlePos then return nil, nil, nil end
-
-            predPos = adjustTargetForEnvironment(muzzlePos, predPos, target.Character)
-            predPos = applySelfVelocityComp(predPos)
-            return target, predPos, muzzlePos
-        end)
-
-        if not ok or not target or not predPos or not muzzlePos then return false end
-
-        if typeof(args[1]) == "CFrame" then
-            args[1] = CFrame.lookAt(muzzlePos, predPos)
         end
-        if typeof(args[2]) == "CFrame" then
-            args[2] = CFrame.new(predPos)
-        elseif typeof(args[2]) == "Vector3" then
-            args[2] = predPos
-        end
-
-        return true, oldNamecall(self, unpack(args))
     end
-
-    return false
+    buildList()
 end
 
-if not getgenv().FlickHubNamecallInstalled then
-    local hookOk, hookError = pcall(function()
-        getgenv().FlickHubOldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-            local oldNamecall = getgenv().FlickHubOldNamecall
-            local method = getnamecallmethod()
+-- ========== KNIFE: target list window ==========
+local knifeTargetListGui = nil
 
-            if oldNamecall and method == "FireServer" and typeof(self) == "Instance"
-                and (self.Name == "KnifeThrown" or self.Name == "Shoot") then
-                local handler = getgenv().Knife2Handler
-                if handler then
-                    local ok, handled, result = pcall(handler, self, oldNamecall, method, ...)
-                    if ok and handled then
-                        return result
-                    end
-                end
-            end
+local function openKnifeTargetList()
+    if knifeTargetListGui then
+        pcall(function() knifeTargetListGui:Destroy() end)
+        knifeTargetListGui = nil
+        return   -- pressing again closes it
+    end
 
-            if oldNamecall then
-                return oldNamecall(self, ...)
-            end
-        end))
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "Flick_KnifeTargets"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 1000
+    sg.Parent = getSafeParent()
+    knifeTargetListGui = sg
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.fromOffset(320, 420)
+    frame.Position = UDim2.new(0.5, -160, 0.5, -210)
+    frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+    frame.BorderSizePixel = 0
+    frame.Parent = sg
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+
+    local st = Instance.new("UIStroke", frame)
+    st.Color = Color3.fromRGB(80, 80, 90)
+    st.Transparency = 0.4
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -80, 0, 40)
+    title.Position = UDim2.fromOffset(14, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "KNIFE TARGETS"
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 14
+    title.TextColor3 = Color3.new(1, 1, 1)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
+
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.fromOffset(26, 26)
+    close.Position = UDim2.new(1, -36, 0, 7)
+    close.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+    close.AutoButtonColor = false
+    close.Text = "×"
+    close.Font = Enum.Font.GothamBold
+    close.TextSize = 15
+    close.TextColor3 = Color3.new(1, 1, 1)
+    close.BorderSizePixel = 0
+    close.Parent = frame
+    Instance.new("UICorner", close).CornerRadius = UDim.new(0, 6)
+    close.MouseButton1Click:Connect(function()
+        pcall(function() sg:Destroy() end)
+        knifeTargetListGui = nil
     end)
 
-    if hookOk then
-        getgenv().FlickHubNamecallInstalled = true
-        print("[CORE] Unified namecall hook installed.")
-    else
-        warn("[CORE] Unified namecall hook failed: " .. tostring(hookError))
+    local listScroll = Instance.new("ScrollingFrame")
+    listScroll.Size = UDim2.new(1, -16, 1, -84)
+    listScroll.Position = UDim2.fromOffset(8, 42)
+    listScroll.BackgroundTransparency = 1
+    listScroll.BorderSizePixel = 0
+    listScroll.ScrollBarThickness = 3
+    listScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    listScroll.CanvasSize = UDim2.new()
+    listScroll.Parent = frame
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4)
+    layout.Parent = listScroll
+
+    -- reset the custom target: back to the priority mode
+    local reset = Instance.new("TextButton")
+    reset.Size = UDim2.new(1, -16, 0, 30)
+    reset.Position = UDim2.new(0, 8, 1, -36)
+    reset.BackgroundColor3 = Color3.fromRGB(60, 40, 40)
+    reset.AutoButtonColor = false
+    reset.Text = "СБРОСИТЬ КАСТОМНУЮ ЦЕЛЬ"
+    reset.Font = Enum.Font.GothamBold
+    reset.TextSize = 12
+    reset.TextColor3 = Color3.new(1, 1, 1)
+    reset.BorderSizePixel = 0
+    reset.Parent = frame
+    Instance.new("UICorner", reset).CornerRadius = UDim.new(0, 6)
+    reset.MouseButton1Click:Connect(function()
+        Config.KnifeCustomName = ""
+        if Config.KnifeTargetMode == "Custom" then
+            Config.KnifeTargetMode = "Cursor: FOV"
+        end
+        saveConfig()
+        print("[KNIFE] custom target reset")
+        pcall(function() sg:Destroy() end)
+        knifeTargetListGui = nil
+    end)
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local isLive = isAlive(player)
+            local blocked = isBlacklisted(player)
+            local chosen = (Config.KnifeCustomName == player.Name)
+
+            local row = Instance.new("TextButton")
+            row.Size = UDim2.new(1, 0, 0, 44)
+            row.BackgroundColor3 = chosen and Color3.fromRGB(40, 60, 90)
+                or Color3.fromRGB(28, 28, 34)
+            row.BackgroundTransparency = (isLive and not blocked) and 0 or 0.55
+            row.AutoButtonColor = false
+            row.Text = ""
+            row.BorderSizePixel = 0
+            row.Parent = listScroll
+            Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+
+            local label = Instance.new("TextLabel")
+            label.Size = UDim2.new(1, -90, 1, 0)
+            label.Position = UDim2.fromOffset(12, 0)
+            label.BackgroundTransparency = 1
+            label.Text = player.Name
+            label.Font = Enum.Font.GothamMedium
+            label.TextSize = 13
+            label.TextColor3 = Color3.new(1, 1, 1)
+            label.TextXAlignment = Enum.TextXAlignment.Left
+            label.Parent = row
+
+            local state = Instance.new("TextLabel")
+            state.Size = UDim2.fromOffset(80, 44)
+            state.Position = UDim2.new(1, -88, 0, 0)
+            state.BackgroundTransparency = 1
+            state.Text = blocked and "BLOCKED" or (isLive and "ALIVE" or "DEAD")
+            state.Font = Enum.Font.GothamBold
+            state.TextSize = 11
+            state.TextColor3 = blocked and Color3.fromRGB(255, 120, 120)
+                or (isLive and Color3.fromRGB(140, 200, 140) or Color3.fromRGB(140, 140, 150))
+            state.TextXAlignment = Enum.TextXAlignment.Right
+            state.Parent = row
+
+            row.MouseButton1Click:Connect(function()
+                if not isLive or blocked then return end
+                Config.KnifeCustomName = player.Name
+                Config.KnifeTargetMode = "Custom"
+                saveConfig()
+                print("[KNIFE] target: " .. player.Name)
+                pcall(function() sg:Destroy() end)
+                knifeTargetListGui = nil
+            end)
+        end
     end
 end
 
-local waitingForBind = false
-local bindBtnRef
-local waitingForLockBind = false
-local lockBindBtnRef
-local waitingForKnifeLockBind = false
-local knifeLockBindBtnRef
+-- ========== KEYBINDS (one InputBegan connection) ==========
+local BIND_DEFS = {
+    flick = { key = "Keybind", label = "⌨️ FLICK KEY: " },
+    lock = { key = "LockKey", label = "🔒 GUN LOCK KEY: " },
+    knifelock = { key = "KnifeLockKey", label = "🔪 KNIFE LOCK KEY: " },
+    knifelist = { key = "KnifeTargetKey", label = "🎯 KNIFE LIST KEY: " },
+}
+local waitingBind = nil
+local bindButtons = {}
+
+local function bindText(id)
+    local d = BIND_DEFS[id]
+    local k = Config[d.key]
+    return d.label .. ((type(k) == "string" and k ~= "") and k or "—")
+end
 
 local function setupKeybind()
-    if getgenv().GunKeybindConn then
-        pcall(function() getgenv().GunKeybindConn:Disconnect() end)
+    if genv.HubInputConn then
+        pcall(function() genv.HubInputConn:Disconnect() end)
+    end
+    if genv.GunKeybindConn then
+        pcall(function() genv.GunKeybindConn:Disconnect() end)
+        genv.GunKeybindConn = nil
+    end
+    if genv.Knife2TargetConn then
+        pcall(function() genv.Knife2TargetConn:Disconnect() end)
+        genv.Knife2TargetConn = nil
     end
 
-    getgenv().GunKeybindConn = UserInputService.InputBegan:Connect(function(input, gp)
+    genv.HubInputConn = UIS.InputBegan:Connect(function(input, gp)
+        if not alive() then return end
+
+        -- rebinding is caught BEFORE the gp check: ESC arrives as processed
+        if waitingBind then
+            local id = waitingBind
+            waitingBind = nil
+            if input.KeyCode == Enum.KeyCode.Escape then
+                Config[BIND_DEFS[id].key] = ""
+                saveConfig()
+            elseif input.KeyCode ~= Enum.KeyCode.Unknown then
+                Config[BIND_DEFS[id].key] = input.KeyCode.Name
+                saveConfig()
+            end
+            if bindButtons[id] then bindButtons[id].Text = bindText(id) end
+            return
+        end
+
         if gp then return end
 
-        -- Переназначение бинда флика
-        if waitingForBind then
-            waitingForBind = false
-            if input.KeyCode ~= Enum.KeyCode.Unknown then
-                Config.Keybind = (input.KeyCode == Enum.KeyCode.Escape) and "" or input.KeyCode.Name
-                saveConfig()
-                if bindBtnRef then
-                    bindBtnRef.Text = "⌨️ BIND: " .. Config.Keybind
-                end
-            end
-            return
+        local function matches(name)
+            if type(name) ~= "string" or name == "" then return false end
+            local ok, k = pcall(function() return Enum.KeyCode[name] end)
+            return ok and k ~= nil and input.KeyCode == k
         end
 
-        -- Переназначение бинда лока
-        if waitingForLockBind then
-            waitingForLockBind = false
-            if input.KeyCode ~= Enum.KeyCode.Unknown then
-                Config.LockKey = (input.KeyCode == Enum.KeyCode.Escape) and "" or input.KeyCode.Name
-                saveConfig()
-                if lockBindBtnRef then
-                    lockBindBtnRef.Text = "🔒 LOCK KEY: " .. Config.LockKey
-                end
-            end
+        if matches(Config.LockKey) then
+            task.spawn(lockToggle)
             return
         end
-
-        -- Переназначение бинда лока ножа
-        if waitingForKnifeLockBind then
-            waitingForKnifeLockBind = false
-            if input.KeyCode ~= Enum.KeyCode.Unknown then
-                Config.KnifeLockKey = (input.KeyCode == Enum.KeyCode.Escape) and "" or input.KeyCode.Name
-                saveConfig()
-                if knifeLockBindBtnRef then
-                    knifeLockBindBtnRef.Text = "🔪 KNIFE LOCK KEY: " .. Config.KnifeLockKey
-                end
-            end
+        if matches(Config.KnifeLockKey) then
+            task.spawn(knifeLockToggle)
             return
         end
-
-        -- Лок цели пушки
-        local okLock, lockKey = pcall(function() return Enum.KeyCode[Config.LockKey] end)
-        if okLock and lockKey and input.KeyCode == lockKey then
-            task.spawn(function() lockToggle(false) end)
+        if matches(Config.KnifeTargetKey) then
+            task.spawn(openKnifeTargetList)
             return
         end
-
-        -- Лок цели ножа
-        local okKnifeLock, knifeLockKey = pcall(function() return Enum.KeyCode[Config.KnifeLockKey] end)
-        if okKnifeLock and knifeLockKey and input.KeyCode == knifeLockKey then
-            task.spawn(function() lockToggle(true) end)
-            return
-        end
-
-        -- Флик пушки
-        local okKey, key = pcall(function() return Enum.KeyCode[Config.Keybind] end)
-        if okKey and key and input.KeyCode == key then
+        if matches(Config.Keybind) then
             task.spawn(flickToMurderer)
         end
     end)
 end
 
+-- ========== MISC (speed / jump / fov) ==========
+local MISC_DEFAULT_SPEED, MISC_DEFAULT_JUMP, MISC_DEFAULT_FOV = 16, 50, 70
+local miscPrev = { speed = false, jump = false, fov = false }
 
+local function miscOnCharacter(char)
+    local hum = char:WaitForChild("Humanoid", 5)
+    if not hum then return end
+    if Config.MiscSpeed then
+        hum.WalkSpeed = Config.MiscSpeedValue or 17
+    end
+    if Config.MiscJump then
+        hum.UseJumpPower = true
+        hum.JumpPower = Config.MiscJumpValue or 51
+    end
+end
+
+local function startMisc()
+    if LocalPlayer.Character then
+        pcall(function() miscOnCharacter(LocalPlayer.Character) end)
+    end
+
+    if genv.HubCharConn then
+        pcall(function() genv.HubCharConn:Disconnect() end)
+    end
+    genv.HubCharConn = LocalPlayer.CharacterAdded:Connect(function(char)
+        task.spawn(function() miscOnCharacter(char) end)
+    end)
+
+    task.spawn(function()
+        while alive() do
+            task.wait(0.1)
+            if not alive() then break end
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChild("Humanoid")
+
+            if hum then
+                if Config.MiscSpeed then
+                    hum.WalkSpeed = Config.MiscSpeedValue or 17
+                elseif miscPrev.speed then
+                    hum.WalkSpeed = MISC_DEFAULT_SPEED
+                end
+
+                if Config.MiscJump then
+                    hum.UseJumpPower = true
+                    hum.JumpPower = Config.MiscJumpValue or 51
+                elseif miscPrev.jump then
+                    hum.UseJumpPower = true
+                    hum.JumpPower = MISC_DEFAULT_JUMP
+                end
+            end
+
+            local cam = Workspace.CurrentCamera
+            if cam then
+                if Config.MiscFov then
+                    cam.FieldOfView = Config.MiscFovValue or 90
+                elseif miscPrev.fov then
+                    cam.FieldOfView = MISC_DEFAULT_FOV
+                end
+            end
+
+            miscPrev.speed, miscPrev.jump, miscPrev.fov = Config.MiscSpeed, Config.MiscJump, Config.MiscFov
+        end
+    end)
+end
+
+-- ========== UNLOAD ==========
 local MainGui, MainFrame, CircleButton = nil, nil, nil
 
 local function fullUnload()
-    getgenv().GunRunning = false
-    getgenv().Knife2Running = false
-    getgenv().Knife2Busy = false
-    getgenv().lockedGunTarget = nil
-    getgenv().lockedKnifeTarget = nil
-    getgenv().Knife2Handler = nil
-    if getgenv().MotionTrackerConnection then
-        pcall(function() getgenv().MotionTrackerConnection:Disconnect() end)
-        getgenv().MotionTrackerConnection = nil
+    local wasBusy = cameraBusy
+    genv.HubRunning = false
+    genv.HubSession = nil
+    genv.HubDispatch = nil   -- the hook stays in the metatable but now passes everything through
+
+    for _, key in ipairs({"HubInputConn", "HubHeartbeatConn", "HubCharConn", "GunKeybindConn", "Knife2TargetConn"}) do
+        local c = genv[key]
+        if c then
+            pcall(function() c:Disconnect() end)
+            genv[key] = nil
+        end
     end
-    pcall(function() if espFolder then espFolder:Destroy() end end)
-    pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.Default end)
-    if getgenv().GunKeybindConn then
-        pcall(function() getgenv().GunKeybindConn:Disconnect() end)
-        getgenv().GunKeybindConn = nil
+
+    -- put speed / jump / fov back if we were holding them
+    pcall(function()
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChild("Humanoid")
+        if hum then
+            if miscPrev.speed then hum.WalkSpeed = MISC_DEFAULT_SPEED end
+            if miscPrev.jump then hum.UseJumpPower = true hum.JumpPower = MISC_DEFAULT_JUMP end
+        end
+        local cam = Workspace.CurrentCamera
+        if cam and miscPrev.fov then cam.FieldOfView = MISC_DEFAULT_FOV end
+    end)
+
+    if wasBusy then
+        pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.Default end)
     end
+
     pcall(function() if MainGui then MainGui:Destroy() end end)
     pcall(function()
-        local notif = getSafeParent():FindFirstChild("Flick_Notify")
-        if notif then notif:Destroy() end
+        local parent = getSafeParent()
+        for _, nm in ipairs({"Flick_Notify", "Flick_Blacklist", "Flick_TargetList", "Flick_KnifeTargets"}) do
+            local g = parent:FindFirstChild(nm)
+            if g then g:Destroy() end
+        end
     end)
-    MainGui, MainFrame, CircleButton, bindBtnRef = nil, nil, nil, nil
-    waitingForBind = false
-    waitingForLockBind = false
-    waitingForKnifeLockBind = false
-    getgenv().Knife2Cleanup = nil
-    getgenv().GunCleanup = nil
-    getgenv().GunLoaded = nil
-    getgenv().Flick = nil
+    pcall(function()
+        local esp = WS:FindFirstChild("FlickESP")
+        if esp then esp:Destroy() end
+    end)
+    knifeTargetListGui = nil
+    MainGui, MainFrame, CircleButton = nil, nil, nil
+    bindButtons = {}
+    waitingBind = nil
+    lockedGunTarget = nil
+    lockedKnifeTarget = nil
+
+    genv.HubCleanup = nil
+    genv.GunCleanup = nil
+    genv.Knife2Cleanup = nil
+    genv.GunLoaded = nil
+    genv.Flick = nil
+    genv.GunMainGui = nil
     print("[CORE] Fully unloaded.")
 end
+
+-- ========== MAIN GUI ==========
 local function createMainGUI()
     local TweenService = game:GetService("TweenService")
     local UserInputService = game:GetService("UserInputService")
     local Players = game:GetService("Players")
 
-    -- ═════════ ПАЛИТРА (БЕЗ fromHex, ТОЛЬКО fromRGB) ═════════
     local C = {
         bg      = Color3.fromRGB(10, 10, 10),
         bg2     = Color3.fromRGB(21, 21, 21),
@@ -1696,7 +2264,7 @@ local function createMainGUI()
     local okParent = pcall(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
     if not okParent or not gui.Parent then gui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui") end
 
-    -- ═════════ ГЛАВНОЕ ОКНО ═════════
+    -- ═════════ MAIN WINDOW ═════════
     local main = Instance.new("Frame")
     main.Name = "Main"
     main.Size = UDim2.fromOffset(380, 520)
@@ -1800,7 +2368,7 @@ local function createMainGUI()
     pad.Parent = scroll
 
     local order = 0
-    local function nextOrder() order += 1 return order end
+    local function nextOrder() order = order + 1 return order end
 
     local function newRow(height)
         local row = Instance.new("Frame")
@@ -1816,7 +2384,7 @@ local function createMainGUI()
         return row
     end
 
-    -- ═════════ ЭЛЕМЕНТЫ ═════════
+    -- ═════════ ELEMENTS ═════════
     local function addSection(text)
         local l = newLabel(scroll, string.upper(text), FONT_B, 11, C.sub)
         l.Size = UDim2.new(1, 0, 0, 22)
@@ -1881,7 +2449,7 @@ local function createMainGUI()
         decimals = decimals or 0
         local defaultVal = min
         if Config[key] == nil then Config[key] = defaultVal end
-        Config[key] = tonumber(Config[key]) or defaultVal -- Защита от текста в конфиге
+        Config[key] = tonumber(Config[key]) or defaultVal
         local mult = 10 ^ decimals
         local row = newRow(52)
 
@@ -2072,9 +2640,22 @@ local function createMainGUI()
         end)
     end
 
-    -- ═════════ ЭЛЕМЕНТЫ МЕНЮ ═════════
+    local function addBindBtn(id)
+        local btn
+        btn = addBtn(bindText(id), function()
+            waitingBind = id
+            btn.Text = "⌨️ PRESS ANY KEY... (ESC = clear)"
+            task.wait(3)
+            if waitingBind == id then
+                waitingBind = nil
+                btn.Text = bindText(id)
+            end
+        end)
+        bindButtons[id] = btn
+    end
+
+    -- ═════════ MENU ═════════
     addSection("Mode")
-    addToggle("NOTIFICATIONS", "NotificationsEnabled")
     addToggle("VISUAL FLICK", "VisualFlick")
     addToggle("SILENT AIM", "SilentAim")
     addToggle("FLICK", "Enabled")
@@ -2100,110 +2681,7 @@ local function createMainGUI()
     addSection("Target")
     addDropdown("TARGET PART", "TargetPart", {"HumanoidRootPart", "Head", "UpperTorso", "LowerTorso", "LeftArm", "RightArm", "LeftLeg", "RightLeg"})
     addDropdown("TARGET MODE", "TargetMode", {"Murderer", "Random", "Custom"})
-    addBtn("👥 CUSTOM TARGET LIST", function()
-        local sg = getSafeParent():FindFirstChild("Flick_TargetList")
-        if sg then sg:Destroy() end
-        sg = Instance.new("ScreenGui")
-        sg.Name = "Flick_TargetList"
-        sg.ResetOnSpawn = false
-        sg.IgnoreGuiInset = true
-        sg.DisplayOrder = 1000
-        sg.Parent = getSafeParent()
-        local frame = Instance.new("Frame")
-        frame.Size = UDim2.fromOffset(320, 420)
-        frame.Position = UDim2.new(0.5, -160, 0.5, -210)
-        frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
-        frame.BorderSizePixel = 0
-        frame.Parent = sg
-        Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
-        local st = Instance.new("UIStroke", frame)
-        st.Color = Color3.fromRGB(80, 80, 90); st.Transparency = 0.4
-        local title = Instance.new("TextLabel")
-        title.Size = UDim2.new(1, -80, 0, 40)
-        title.Position = UDim2.fromOffset(14, 0)
-        title.BackgroundTransparency = 1
-        title.Text = "TARGETS"
-        title.Font = Enum.Font.GothamBold
-        title.TextSize = 14
-        title.TextColor3 = Color3.new(1, 1, 1)
-        title.TextXAlignment = Enum.TextXAlignment.Left
-        title.Parent = frame
-        local close = Instance.new("TextButton")
-        close.Size = UDim2.fromOffset(26, 26)
-        close.Position = UDim2.new(1, -36, 0, 7)
-        close.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
-        close.AutoButtonColor = false
-        close.Text = "×"
-        close.Font = Enum.Font.GothamBold
-        close.TextSize = 15
-        close.TextColor3 = Color3.new(1, 1, 1)
-        close.BorderSizePixel = 0
-        close.Parent = frame
-        Instance.new("UICorner", close).CornerRadius = UDim.new(0, 6)
-        close.MouseButton1Click:Connect(function() sg:Destroy() end)
-        local scroll = Instance.new("ScrollingFrame")
-        scroll.Size = UDim2.new(1, -16, 1, -50)
-        scroll.Position = UDim2.fromOffset(8, 42)
-        scroll.BackgroundTransparency = 1
-        scroll.BorderSizePixel = 0
-        scroll.ScrollBarThickness = 3
-        scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-        scroll.CanvasSize = UDim2.new()
-        scroll.Parent = frame
-        local layout = Instance.new("UIListLayout")
-        layout.Padding = UDim.new(0, 4)
-        layout.Parent = scroll
-        local function buildList()
-            for _, c in ipairs(scroll:GetChildren()) do
-                if c:IsA("TextButton") then c:Destroy() end
-            end
-            for _, player in ipairs(Players:GetPlayers()) do
-                if player ~= LocalPlayer then
-                    local dist = getTargetDistance(player)
-                    local isNear = dist <= Config.RandomMaxDistance
-                    local alive = isAlive(player)
-                    local chosen = (player.Name == Config.CustomTargetName)
-                    local row = Instance.new("TextButton")
-                    row.Size = UDim2.new(1, 0, 0, 64)
-                    row.BackgroundColor3 = chosen and Color3.fromRGB(40, 60, 90) or Color3.fromRGB(28, 28, 34)
-                    row.BackgroundTransparency = isNear and 0 or 0.55
-                    row.AutoButtonColor = false
-                    row.Text = ""
-                    row.BorderSizePixel = 0
-                    row.Parent = scroll
-                    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
-                    local avatar = Instance.new("ImageLabel")
-                    avatar.Size = UDim2.fromOffset(40, 56)
-                    avatar.Position = UDim2.fromOffset(4, 4)
-                    avatar.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
-                    avatar.BorderSizePixel = 0
-                    avatar.Image = string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", player.UserId)
-                    avatar.ImageTransparency = isNear and 0 or 0.4
-                    avatar.Parent = row
-                    Instance.new("UICorner", avatar).CornerRadius = UDim.new(1, 0)
-                    local label = Instance.new("TextLabel")
-                    label.Size = UDim2.new(1, -66, 1, 0)
-                    label.Position = UDim2.fromOffset(64, 0)
-                    label.BackgroundTransparency = 1
-                    label.Text = string.format("%s  ·  %s", player.Name, isNear and "NEAR" or "FAR")
-                    label.Font = isNear and Enum.Font.GothamBold or Enum.Font.Gotham
-                    label.TextSize = 12
-                    label.TextColor3 = isNear and Color3.fromRGB(235, 235, 245) or Color3.fromRGB(140, 140, 150)
-                    label.TextXAlignment = Enum.TextXAlignment.Left
-                    label.Parent = row
-                    row.MouseButton1Click:Connect(function()
-                        if not alive then return end
-                        Config.CustomTargetName = player.Name
-                        Config.TargetMode = "Custom"
-                        saveConfig()
-                        notify("Target: " .. player.Name, 2)
-                        sg:Destroy()
-                    end)
-                end
-            end
-        end
-        buildList()
-    end)
+    addBtn("👥 CUSTOM TARGET LIST", function() openTargetList() end)
     addToggle("SELF VEL COMP", "SelfVelocityComp")
 
     addSection("Predict")
@@ -2222,60 +2700,75 @@ local function createMainGUI()
     addSlider("WALL OFFSET", "WallOffset", 0.1, 3.0, 2)
     addSlider("FALL RAISE", "FallRaise", 0.5, 6.0, 2)
     addSlider("RAY RANGE", "RayCheckRange", 2.0, 15.0, 1)
+
     addSection("Unequip")
     addToggle("UNEQUIP AFTER SHOT", "UnequipAfterShot")
     addSlider("MIN DELAY (ms)", "UnequipDelayMin", 0, 2000, 0)
     addSlider("MAX DELAY (ms)", "UnequipDelayMax", 0, 3000, 0)
-addSection("Player (MISC)")
-addToggle("WALK SPEED", "MiscSpeed")
-addSlider("SPEED VALUE", "MiscSpeedValue", 4, 60, 0)
-addToggle("JUMP POWER", "MiscJump")
-addSlider("JUMP VALUE", "MiscJumpValue", 10, 120, 0)
 
-addSection("Camera (MISC)")
-addToggle("CUSTOM FOV", "MiscFov")
-addSlider("FOV VALUE", "MiscFovValue", 50, 120, 0)
+    addSection("Player (MISC)")
+    addToggle("WALK SPEED", "MiscSpeed")
+    addSlider("SPEED VALUE", "MiscSpeedValue", 4, 60, 0)
+    addToggle("JUMP POWER", "MiscJump")
+    addSlider("JUMP VALUE", "MiscJumpValue", 10, 120, 0)
 
-addSection("Target Lock")
-lockBindBtnRef = addBtn("🔒 LOCK KEY: " .. Config.LockKey, function()
-    waitingForLockBind = true
-    lockBindBtnRef.Text = "🔒 PRESS ANY KEY..."
-    task.wait(3)
-    if waitingForLockBind then
-        waitingForLockBind = false
-        lockBindBtnRef.Text = "🔒 LOCK KEY: " .. Config.LockKey
-    end
-end)
-addSlider("LOCK RADIUS", "LockRadius", 30, 600, 0)
-addSlider("LOCK MAX DIST", "LockMaxDist", 20, 500, 0)
-addBtn("🎯 LOCK / UNLOCK NOW", function() lockToggle(false) end)
+    addSection("Camera (MISC)")
+    addToggle("CUSTOM FOV", "MiscFov")
+    addSlider("FOV VALUE", "MiscFovValue", 50, 120, 0)
 
-addSection("Knife")
-addToggle("KNIFE ENABLED", "KnifeEnabled")
-addToggle("KNIFE ESP", "KnifeESP")
-addToggle("KNIFE AUTO RETURN", "KnifeAutoReturn")
-addToggle("KNIFE WALL CHECK", "KnifeWallCheck")
-addSlider("KNIFE SPEED", "KnifeSpeed", 40, 250, 0)
-addSlider("KNIFE AIM HEIGHT", "KnifeAimHeight", 0.8, 2.0, 2)
-addSlider("KNIFE LAG COMP", "KnifeLagComp", 0, 0.4, 2)
-addSlider("KNIFE LEAD SCALE", "KnifeLeadScale", 0.1, 1.5, 2)
-addSlider("KNIFE MAX DIST", "KnifeMaxDistance", 10, 150, 0)
-addSlider("KNIFE LOCK FOV", "KnifeFovRadius", 50, 800, 0)
-addSlider("KNIFE AIM SPEED", "KnifeAimSpeed", 0.1, 1.5, 2)
-addSlider("KNIFE RETURN SPEED", "KnifeReturnSpeed", 10, 200, 0)
-knifeLockBindBtnRef = addBtn("🔪 KNIFE LOCK KEY: " .. Config.KnifeLockKey, function()
-    waitingForKnifeLockBind = true
-    knifeLockBindBtnRef.Text = "🔪 PRESS ANY KEY..."
-    task.wait(3)
-    if waitingForKnifeLockBind then
-        waitingForKnifeLockBind = false
-        knifeLockBindBtnRef.Text = "🔪 KNIFE LOCK KEY: " .. Config.KnifeLockKey
-    end
-end)
-addBtn("🎯 KNIFE LOCK / UNLOCK NOW", function() lockToggle(true) end)
+    addSection("Gun Lock")
+    addBindBtn("lock")
+    addSlider("LOCK RADIUS", "LockRadius", 30, 600, 0)
+    addSlider("LOCK MAX DIST", "LockMaxDist", 20, 500, 0)
+    addBtn("🎯 GUN LOCK / UNLOCK NOW", function() lockToggle() end)
 
-addSection("Lists")
-addBtn("🚫 BLACKLIST (KNIFE ONLY)", function() openBlacklist() end)
+    -- ───────── KNIFE ─────────
+    addSection("Knife")
+    addToggle("KNIFE ENABLED", "KnifeEnabled")
+    addToggle("KNIFE VISUAL FLICK", "KnifeVisualFlick")
+    addToggle("KNIFE AUTO RETURN", "KnifeAutoReturn")
+    addToggle("KNIFE ESP MARKER", "KnifeESP")
+    addToggle("KNIFE PING COMP", "KnifePingComp")
+
+    addSection("Knife Prediction")
+    addSlider("KNIFE SPEED", "KnifeSpeed", 50, 200, 0)
+    addSlider("LEAD SCALE", "KnifeLeadScale", 0, 2, 2)
+    addSlider("LAG COMP", "KnifeLagComp", 0, 0.4, 3)
+    addSlider("AIM HEIGHT", "KnifeAimHeight", 0.8, 2.0, 2)
+    addSlider("MAX DROP", "KnifeMaxDrop", 0, 15, 0)
+    addSlider("MAX RISE", "KnifeMaxRise", 0, 10, 0)
+
+    addSection("Knife Aim")
+    addSlider("KNIFE AIM SPEED", "KnifeAimSpeed", 0.05, 1, 2)
+    addSlider("KNIFE TOLERANCE", "KnifeAimToleranceDeg", 0.05, 2, 2)
+    addSlider("KNIFE MAX PIX/FRAME", "KnifeAimMaxPixels", 100, 3000, 0)
+    addSlider("KNIFE SENSITIVITY", "KnifeSensitivityPxPerRad", 100, 6000, 0)
+
+    addSection("Knife Return")
+    addSlider("KNIFE RETURN SPEED", "KnifeReturnSpeed", 6, 120, 0)
+    addSlider("KNIFE RETURN DELAY", "KnifeReturnDelay", 0, 2000, 0)
+    addSlider("KNIFE RANDOM DELAY", "KnifeReturnRandomDelayMs", 0, 500, 0)
+    addSlider("KNIFE RANDOM X", "KnifeReturnRandomPxX", 0, 1500, 0)
+    addSlider("KNIFE RANDOM Y", "KnifeReturnRandomPxY", 0, 1500, 0)
+    addSlider("KNIFE JITTER", "KnifeReturnJitter", 0, 1, 2)
+
+    addSection("Knife Targeting")
+    addDropdown("KNIFE MODE", "KnifeTargetMode", {"Cursor: Screen", "Cursor: FOV", "Cursor: 360", "Self: Screen", "Self: 360", "Custom"})
+    addSlider("FOV RADIUS", "KnifeFovRadius", 50, 800, 0)
+    addSlider("MAX DIST", "KnifeMaxDistance", 20, 200, 0)
+    addToggle("WALL CHECK (RAYCAST LOS)", "KnifeWallCheck")
+    addToggle("WALL: SKIP (OFF = AIM BEFORE WALL)", "KnifeWallSkip")
+    addBtn("🎯 OPEN KNIFE TARGET LIST", function() openKnifeTargetList() end)
+    addBindBtn("knifelist")
+
+    addSection("Knife Lock")
+    addBindBtn("knifelock")
+    addSlider("KNIFE LOCK RADIUS", "KnifeLockRadius", 30, 600, 0)
+    addSlider("KNIFE LOCK MAX DIST", "KnifeLockMaxDist", 20, 500, 0)
+    addBtn("🔪 KNIFE LOCK / UNLOCK NOW", function() knifeLockToggle() end)
+
+    addSection("Lists")
+    addBtn("🚫 BLACKLIST", function() openBlacklist() end)
 
     addSection("Actions")
     addBtn("🔫 CHECK MUZZLE", function()
@@ -2311,22 +2804,14 @@ addBtn("🚫 BLACKLIST (KNIFE ONLY)", function() openBlacklist() end)
         saveConfig()
         notify("Loaded. Restarting...", 2)
         task.wait(1)
-        if getgenv().GunCleanup then pcall(getgenv().GunCleanup) end
+        if genv.HubCleanup then pcall(genv.HubCleanup) end
     end)
 
-    bindBtnRef = addBtn("⌨️ BIND: " .. Config.Keybind, function()
-        waitingForBind = true
-        bindBtnRef.Text = "⌨️ PRESS ANY KEY..."
-        task.wait(3)
-        if waitingForBind then
-            waitingForBind = false
-            bindBtnRef.Text = "⌨️ BIND: " .. Config.Keybind
-        end
-    end)
+    addBindBtn("flick")
 
     addBtn("💀 UNLOAD", function() task.wait(0.3); fullUnload() end)
 
-    -- ═════════ КНОПКА ОТКРЫТИЯ ═════════
+    -- ═════════ OPEN BUTTON ═════════
     local openBtn = Instance.new("TextButton")
     openBtn.Name = "OpenButton"
     openBtn.Size = UDim2.fromOffset(48, 48)
@@ -2376,13 +2861,13 @@ addBtn("🚫 BLACKLIST (KNIFE ONLY)", function() openBlacklist() end)
     MainFrame = main
     CircleButton = openBtn
 end
--- ========== ЗАПУСК ==========
-getgenv().GunRunning = true
-getgenv().Knife2Running = true
-getgenv().GunCleanup = fullUnload
-getgenv().Knife2Cleanup = fullUnload
-getgenv().GunLoaded = true
-getgenv().Flick = flickToMurderer
+
+-- ========== START ==========
+genv.HubCleanup = fullUnload
+genv.GunCleanup = fullUnload
+genv.Knife2Cleanup = fullUnload
+genv.GunLoaded = true
+genv.Flick = flickToMurderer
 
 task.spawn(function()
     task.wait(0.5)
@@ -2391,74 +2876,8 @@ end)
 
 setupKeybind()
 createMainGUI()
-getgenv().GunMainGui = MainGui
+genv.GunMainGui = MainGui
+startMisc()
 
 notify("Loaded", 3)
-print("[CORE] Ready.")
-
--- ========== MISC: SPEED / JUMP / CAMERA FOV ==========
-local MISC_DEFAULT_SPEED, MISC_DEFAULT_JUMP, MISC_DEFAULT_FOV = 16, 50, 70
-
-local function miscOnCharacter(char)
-    local hum = char:WaitForChild("Humanoid", 5)
-    if not hum then return end
-    if Config.MiscSpeed then
-        hum.WalkSpeed = Config.MiscSpeedValue or 17
-    end
-    if Config.MiscJump then
-        hum.UseJumpPower = true
-        hum.JumpPower = Config.MiscJumpValue or 51
-    end
-end
-
-if LocalPlayer.Character then
-    pcall(function() miscOnCharacter(LocalPlayer.Character) end)
-end
-
-if not getgenv().GunMiscCharHook then
-    getgenv().GunMiscCharHook = true
-    LocalPlayer.CharacterAdded:Connect(function(char)
-        task.spawn(function() miscOnCharacter(char) end)
-    end)
-end
-
-if not getgenv().GunMiscLoop then
-    getgenv().GunMiscLoop = true
-    local prevSpeed, prevJump, prevFov = false, false, false
-
-    task.spawn(function()
-        while task.wait(0.1) do
-            if getgenv().GunRunning then
-                local char = LocalPlayer.Character
-                local hum = char and char:FindFirstChild("Humanoid")
-
-                if hum then
-                    if Config.MiscSpeed then
-                        hum.WalkSpeed = Config.MiscSpeedValue or 17
-                    elseif prevSpeed then
-                        hum.WalkSpeed = MISC_DEFAULT_SPEED
-                    end
-
-                    if Config.MiscJump then
-                        hum.UseJumpPower = true
-                        hum.JumpPower = Config.MiscJumpValue or 51
-                    elseif prevJump then
-                        hum.UseJumpPower = true
-                        hum.JumpPower = MISC_DEFAULT_JUMP
-                    end
-                end
-
-                local cam = Workspace.CurrentCamera
-                if cam then
-                    if Config.MiscFov then
-                        cam.FieldOfView = Config.MiscFovValue or 90
-                    elseif prevFov then
-                        cam.FieldOfView = MISC_DEFAULT_FOV
-                    end
-                end
-
-                prevSpeed, prevJump, prevFov = Config.MiscSpeed, Config.MiscJump, Config.MiscFov
-            end
-        end
-    end)
-end
+print("[CORE] Ready. Q = gun lock, N = knife lock, " .. tostring(Config.Keybind) .. " = flick.")
