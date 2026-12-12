@@ -505,11 +505,10 @@ local sensitivityMeasured = false
 
 local function calibrateSensitivity()
     if sensitivityMeasured then return end
+    -- never trust the saved value: a stale/foreign number (e.g. the knife's 1843) breaks the aim gain.
+    -- it's only a fallback until the real measurement below finishes.
     if Config.SensitivityPxPerRad and Config.SensitivityPxPerRad > 0 then
         sensitivityPxPerRad = Config.SensitivityPxPerRad
-        sensitivityMeasured = true
-        print(string.format("[CORE] Sensitivity from config: %.0f px/rad", sensitivityPxPerRad))
-        return
     end
     local cam = workspace.CurrentCamera
     if not cam then return end
@@ -662,21 +661,21 @@ end)
 
 -- ========== GUN: prediction ==========
 -- Smoothed velocity comes from the shared tracker (per-player history), not a private cache.
+local velocityCache = setmetatable({}, { __mode = "k" })
 local function getSmoothedVelocity(part)
     if not Config.VelocitySmooth then return part.AssemblyLinearVelocity end
-    local root = part.Parent and part.Parent:FindFirstChild("HumanoidRootPart") or part
-    local m = MotionData[root]
-    if not m or #m.hist == 0 then return part.AssemblyLinearVelocity end
     local now = tick()
-    local sum, n = Vector3.zero, 0
-    for i = #m.hist, 1, -1 do
-        local s = m.hist[i]
-        if now - s.t > 0.1 then break end
-        sum = sum + s.v
-        n = n + 1
+    local cache = velocityCache[part]
+    if not cache then
+        cache = {}
+        velocityCache[part] = cache
     end
-    if n == 0 then return part.AssemblyLinearVelocity end
-    return sum / n
+    table.insert(cache, {v = part.AssemblyLinearVelocity, t = now})
+    while #cache > 0 and now - cache[1].t > 0.1 do table.remove(cache, 1) end
+    local avg = Vector3.zero
+    for _, e in ipairs(cache) do avg = avg + e.v end
+    if #cache > 0 then avg = avg / #cache end
+    return avg
 end
 
 local function getPredictedPosition(part)
@@ -1569,9 +1568,13 @@ do
     espMarker.Parent = espFolder
 
     task.spawn(function()
+        local lastEsp = 0
         while alive() do
             RS.RenderStepped:Wait()
             if not alive() then break end
+            local nowEsp = os.clock()
+            if nowEsp - lastEsp < 0.05 then continue end
+            lastEsp = nowEsp
             if Config.KnifeESP then
                 local target = getKnifeTarget()
                 if target and target.Character then
