@@ -145,7 +145,7 @@ local Config = {
     KnifeSpeed = 100,
     KnifeAimHeight = 2.0,
     KnifeMaxDrop = 6,
-    KnifeMaxRise = 4,
+    KnifeMaxRise = 7,
     KnifeLagComp = 0.12,
     KnifeLeadScale = 0.85,
     KnifeMaxDistance = 70,
@@ -1112,7 +1112,8 @@ local function getKnifePredictedPos(target, originPos)
     local ceilHit = WS:Raycast(Vector3.new(basePos.X + horiz.X, pos.Y + 2, basePos.Z + horiz.Z), Vector3.new(0, 40, 0), geo)
     local ceilingY = ceilHit and ceilHit.Position.Y or (pos.Y + 40)
 
-    local predTargetY = pos.Y + vy * t - 0.5 * g * t * t
+    local tv = t + lag   -- the position you see is `lag` seconds old, so the target has moved that much more vertically too
+    local predTargetY = pos.Y + vy * tv - 0.5 * g * tv * tv
 
     if predTargetY < floorY + 3 then
         predTargetY = floorY + 3
@@ -1122,6 +1123,9 @@ local function getKnifePredictedPos(target, originPos)
     end
 
     local aimY = predTargetY + headOff
+    -- MAX DROP / MAX RISE: ограничиваем, насколько высоко/низко может уйти прицел от текущей головы цели.
+    local refY = pos.Y + headOff
+    aimY = math.clamp(aimY, refY - (Config.KnifeMaxDrop or 6), refY + (Config.KnifeMaxRise or 7))
 
     if aimY > ceilingY - 0.5 then
         aimY = math.min(predTargetY, ceilingY - 0.5)
@@ -2448,13 +2452,16 @@ local function createMainGUI()
         end)
     end
 
-    local function addSlider(name, key, min, max, decimals)
+    local function addSlider(name, key, min, max, decimals, desc)
         decimals = decimals or 0
         local defaultVal = min
         if Config[key] == nil then Config[key] = defaultVal end
         Config[key] = tonumber(Config[key]) or defaultVal
         local mult = 10 ^ decimals
-        local row = newRow(52)
+
+        local hasDesc = desc ~= nil
+        local barY = hasDesc and 74 or 36
+        local row = newRow(barY + 16)
 
         local lbl = newLabel(row, name, FONT_M, 13, C.text)
         lbl.Size = UDim2.new(1, -80, 0, 22)
@@ -2466,9 +2473,18 @@ local function createMainGUI()
         valLbl.Position = UDim2.new(1, -72, 0, 4)
         valLbl.ZIndex = 5
 
+        if hasDesc then
+            local d = newLabel(row, desc, FONT_M, 11, C.sub)
+            d.Size = UDim2.new(1, -24, 0, 40)
+            d.Position = UDim2.fromOffset(12, 24)
+            d.TextWrapped = true
+            d.TextYAlignment = Enum.TextYAlignment.Top
+            d.ZIndex = 5
+        end
+
         local bar = Instance.new("Frame")
         bar.Size = UDim2.new(1, -24, 0, 4)
-        bar.Position = UDim2.new(0, 12, 0, 36)
+        bar.Position = UDim2.new(0, 12, 0, barY)
         bar.BackgroundColor3 = C.bg3
         bar.BorderSizePixel = 0
         bar.ZIndex = 5
@@ -2497,7 +2513,7 @@ local function createMainGUI()
 
         local hit = Instance.new("TextButton")
         hit.Size = UDim2.new(1, 0, 0, 24)
-        hit.Position = UDim2.new(0, 0, 0, 26)
+        hit.Position = UDim2.new(0, 0, 0, barY - 10)
         hit.BackgroundTransparency = 1
         hit.Text = ""
         hit.ZIndex = 8
@@ -2542,6 +2558,16 @@ local function createMainGUI()
                 saveConfig()
             end
         end)
+    end
+
+    local function addNote(text, height)
+        local row = newRow(height or 60)
+        local l = newLabel(row, text, FONT_M, 11, C.sub)
+        l.Size = UDim2.new(1, -24, 1, -8)
+        l.Position = UDim2.fromOffset(12, 4)
+        l.TextWrapped = true
+        l.TextYAlignment = Enum.TextYAlignment.Top
+        l.ZIndex = 5
     end
 
     local function addBtn(name, callback)
@@ -2733,32 +2759,47 @@ local function createMainGUI()
     addToggle("KNIFE ESP MARKER", "KnifeESP")
     addToggle("KNIFE PING COMP", "KnifePingComp")
 
-    addSection("Knife Prediction")
-    addSlider("KNIFE SPEED", "KnifeSpeed", 50, 200, 0)
-    addSlider("LEAD SCALE", "KnifeLeadScale", 0, 2, 2)
-    addSlider("LAG COMP", "KnifeLagComp", 0, 0.4, 3)
-    addSlider("AIM HEIGHT", "KnifeAimHeight", 0.8, 2.0, 2)
-    addSlider("MAX DROP", "KnifeMaxDrop", 0, 15, 0)
-    addSlider("MAX RISE", "KnifeMaxRise", 0, 10, 0)
+    addSection("Knife: Quick Fix Guide")
+    addNote("MISSES BEHIND a runner (everywhere) → LEAD SCALE up\nBEHIND only at long range → KNIFE SPEED down\nBEHIND even up close → LAG COMP up\nMISSES AHEAD → do the opposite\nPASSES UNDER → AIM HEIGHT up · PASSES OVER → AIM HEIGHT down\nTip: turn on KNIFE ESP MARKER and watch the red ball.", 108)
 
-    addSection("Knife Aim")
-    addSlider("KNIFE AIM SPEED", "KnifeAimSpeed", 0.05, 1, 2)
-    addSlider("KNIFE TOLERANCE", "KnifeAimToleranceDeg", 0.05, 2, 2)
-    addSlider("KNIFE MAX PIX/FRAME", "KnifeAimMaxPixels", 100, 3000, 0)
-    addSlider("KNIFE SENSITIVITY", "KnifeSensitivityPxPerRad", 100, 6000, 0)
+    addSection("Knife Lead (left/right running)")
+    addSlider("LEAD SCALE", "KnifeLeadScale", 0, 2, 2,
+        "How much of the calculated lead you use. 1.0 = full. Lower it against zig-zaggers, raise it if you land behind.")
+    addSlider("KNIFE SPEED (studs/s)", "KnifeSpeed", 50, 200, 0,
+        "Speed the math assumes for your knife. Knife lands behind at long range → lower. Lands ahead → raise.")
+    addSlider("LAG COMP (sec)", "KnifeLagComp", 0, 0.4, 3,
+        "Replication delay of other players. Fixes misses that happen even at point blank. Not the same as ping.")
 
-    addSection("Knife Return")
-    addSlider("KNIFE RETURN SPEED", "KnifeReturnSpeed", 6, 120, 0)
-    addSlider("KNIFE RETURN DELAY", "KnifeReturnDelay", 0, 2000, 0)
-    addSlider("KNIFE RANDOM DELAY", "KnifeReturnRandomDelayMs", 0, 500, 0)
-    addSlider("KNIFE RANDOM X", "KnifeReturnRandomPxX", 0, 1500, 0)
-    addSlider("KNIFE RANDOM Y", "KnifeReturnRandomPxY", 0, 1500, 0)
+    addSection("Knife Height (jumping / high / low)")
+    addSlider("AIM HEIGHT (studs)", "KnifeAimHeight", 0.8, 2.0, 2,
+        "Aim point above their centre. Knife passes under → raise. Passes over → lower.")
+    addSlider("MAX DROP (studs)", "KnifeMaxDrop", 0, 15, 0, "Насколько низко может опуститься прицел (для падающих). Слишком низко = нож пролетит выше падающего.")
+    addSlider("MAX RISE (studs)", "KnifeMaxRise", 0, 10, 0,
+        "Caps how far above their head the aim point may go (jumpers). Jump apex is ~6.4, use ~7.")
+
+    addSection("Knife Camera Flick (cosmetic only)")
+    addNote("These only change how the camera flick looks. The knife goes to the predicted point regardless, so none of them can cause a miss.", 56)
+    addSlider("KNIFE AIM SPEED", "KnifeAimSpeed", 0.05, 1, 2,
+        "How fast the camera snaps toward the aim point.")
+    addSlider("KNIFE TOLERANCE", "KnifeAimToleranceDeg", 0.05, 2, 2,
+        "How close (degrees) the camera must get before it stops.")
+    addSlider("KNIFE MAX PIX/FRAME", "KnifeAimMaxPixels", 100, 3000, 0,
+        "Cap on mouse movement per frame during the flick.")
+    addSlider("KNIFE SENSITIVITY (px/rad)", "KnifeSensitivityPxPerRad", 100, 6000, 0,
+        "Flick under/overshoots? Copy the '[CORE] Sensitivity measured' number from the console here.")
+    addSection("Knife Return (cosmetic)")
+    addSlider("KNIFE RETURN SPEED", "KnifeReturnSpeed", 6, 120, 0, "Как быстро камера возвращается после броска. Выше = быстрее.")
+    addSlider("KNIFE RETURN DELAY (ms)", "KnifeReturnDelay", 0, 2000, 0)
+    addSlider("KNIFE RANDOM DELAY (ms)", "KnifeReturnRandomDelayMs", 0, 500, 0)
+    addSlider("KNIFE RANDOM X (px)", "KnifeReturnRandomPxX", 0, 1500, 0)
+    addSlider("KNIFE RANDOM Y (px)", "KnifeReturnRandomPxY", 0, 1500, 0)
     addSlider("KNIFE JITTER", "KnifeReturnJitter", 0, 1, 2)
 
     addSection("Knife Targeting")
+    addNote("Cursor = ближайший к прицелу.\nSelf = ближайший к персонажу.\nScreen = должен быть на экране · FOV = внутри круга · 360 = везде в радиусе.", 70)
     addDropdown("KNIFE MODE", "KnifeTargetMode", {"Cursor: Screen", "Cursor: FOV", "Cursor: 360", "Self: Screen", "Self: 360", "Custom"})
-    addSlider("FOV RADIUS", "KnifeFovRadius", 50, 800, 0)
-    addSlider("MAX DIST", "KnifeMaxDistance", 20, 200, 0)
+    addSlider("FOV RADIUS (px)", "KnifeFovRadius", 50, 800, 0, "Используется только в Cursor: FOV. Размер круга вокруг прицела для поиска цели.")
+    addSlider("MAX DIST (studs)", "KnifeMaxDistance", 20, 200, 0, "Цели дальше этого расстояния игнорируются.")
     addToggle("WALL CHECK (RAYCAST LOS)", "KnifeWallCheck")
     addToggle("WALL: SKIP (OFF = AIM BEFORE WALL)", "KnifeWallSkip")
     addBtn("🎯 OPEN KNIFE TARGET LIST", function() openKnifeTargetList() end)
@@ -2766,10 +2807,9 @@ local function createMainGUI()
 
     addSection("Knife Lock")
     addBindBtn("knifelock")
-    addSlider("KNIFE LOCK RADIUS", "KnifeLockRadius", 30, 600, 0)
-    addSlider("KNIFE LOCK MAX DIST", "KnifeLockMaxDist", 20, 500, 0)
+    addSlider("KNIFE LOCK RADIUS", "KnifeLockRadius", 30, 600, 0, "Расстояние курсора (в пикселях), в пределах которого лок может захватить цель.")
+    addSlider("KNIFE LOCK MAX DIST", "KnifeLockMaxDist", 20, 500, 0, "Лок слетает, если цель дальше этого расстояния.")
     addBtn("🔪 KNIFE LOCK / UNLOCK NOW", function() knifeLockToggle() end)
-
     addSection("Lists")
     addBtn("🚫 BLACKLIST", function() openBlacklist() end)
 
