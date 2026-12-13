@@ -767,47 +767,16 @@ local function smoothReturn(accumX, accumY)
     if not Config.ReturnCamera then return end
     if accumX == 0 and accumY == 0 then return end
 
-    local baseDelay = Config.ReturnDelay + math.random(0, Config.ReturnRandomDelayMs)
-    if baseDelay > 0 then task.wait(baseDelay / 1000) end
+    -- instant return: ONE mouse move, tiny randomness (capped at 20px)
+    local rx = math.floor(math.min(Config.ReturnRandomPxX or 0, 20))
+    local ry = math.floor(math.min(Config.ReturnRandomPxY or 0, 20))
+    local tx = -accumX + math.random(-rx, rx)
+    local ty = -accumY + math.random(-ry, ry)
+    mousemoverel(tx, ty)
 
-    -- direction and distance fixed ONCE
-    local randX = math.random(-Config.ReturnRandomPxX, Config.ReturnRandomPxX)
-    local randY = math.random(-Config.ReturnRandomPxY, Config.ReturnRandomPxY)
-    local targetX = -accumX + randX
-    local targetY = -accumY + randY
-    local dist = math.sqrt(targetX * targetX + targetY * targetY)
-    if dist < 1 then return end
-
-    -- N frames for the whole return: ReturnSpeed 25 -> 16 frames, 40 -> 10, 120 -> 3
-    local N = math.clamp(math.floor(400 / math.max(Config.ReturnSpeed, 3)), 3, 120)
-    local stepX0 = targetX / N
-    local stepY0 = targetY / N
-
-    local jitter = math.clamp(Config.ReturnJitter or 0.15, 0, 1)
-    local jitterPx = jitter * 0.8
-
-    local cx, cy = 0, 0
-    for i = 1, N do
-        if not alive() then break end
-
-        local stepX, stepY
-        if i == N then
-            stepX = targetX - cx
-            stepY = targetY - cy
-        else
-            stepX = stepX0
-            stepY = stepY0
-            if jitterPx > 0.01 then
-                stepX = stepX + (math.random() * 2 - 1) * jitterPx
-                stepY = stepY + (math.random() * 2 - 1) * jitterPx
-            end
-        end
-
-        mousemoverel(stepX, stepY)
-        cx = cx + stepX
-        cy = cy + stepY
-        RS.RenderStepped:Wait()
-    end
+    -- keep the mouse lock alive until the camera has consumed the delta
+    RS.RenderStepped:Wait()
+    RS.RenderStepped:Wait()
 end
 
 local function angleBetween(a, b)
@@ -830,20 +799,7 @@ local function aimLoop(getTargetPos)
     local pxPerRad = (sensitivityPxPerRad > 50) and sensitivityPxPerRad or 400
     local commanded = 0
 
-    local N = math.clamp(math.floor(8 / math.max(Config.AimSpeed, 0.05)), 3, 120)
-    local perFrameAngle = initialAngle / N
-
-    for _ = 1, N + 4 do
-        if not alive() then return accumX, accumY, lockedTarget, true end
-
-        local fresh = getTargetPos()
-        if fresh then lockedTarget = fresh end
-
-        local yaw, pitch = getAngularDelta(cam, lockedTarget)
-        local angle = math.sqrt(yaw * yaw + pitch * pitch)
-        if angle < tolerance then return accumX, accumY, lockedTarget, true end
-
-        local scale = math.min(perFrameAngle, angle) / angle
+    local function push(yaw, pitch, scale)
         local dx = yaw * pxPerRad * scale
         local dy = -pitch * pxPerRad * scale
         local mag = math.sqrt(dx * dx + dy * dy)
@@ -855,20 +811,40 @@ local function aimLoop(getTargetPos)
         accumX = accumX + dx
         accumY = accumY + dy
         commanded = commanded + mag / pxPerRad
-        RS.RenderStepped:Wait()
     end
 
+    -- STAGE 1: time-based glide. AimSpeed 1.0 -> ~0.03s (about 2 frames), 0.05 -> ~0.5s
+    local speedCl = math.clamp(Config.AimSpeed, 0.05, 1)
+    local duration = 0.03 + (1 - speedCl) * 0.5
+    local elapsed = 0
+    local dt = 1 / 60
+
+    while alive() do
+        local fresh = getTargetPos()
+        if fresh then lockedTarget = fresh end
+
+        local yaw, pitch = getAngularDelta(cam, lockedTarget)
+        local angle = math.sqrt(yaw * yaw + pitch * pitch)
+        if angle < tolerance then break end
+
+        local timeLeft = duration - elapsed
+        local scale = (timeLeft <= dt) and 1 or (dt / timeLeft)
+        push(yaw, pitch, scale)
+
+        dt = math.clamp(RS.RenderStepped:Wait(), 0.001, 0.05)
+        elapsed = elapsed + dt
+        if scale >= 1 or elapsed > 1.5 then break end
+    end
+
+    -- let the last commands land (input lag), then check how far we really turned
     RS.RenderStepped:Wait()
+    RS.RenderStepped:Wait()
+
     local turned = angleBetween(startLook, cam.CFrame.LookVector)
-
-    if commanded > math.rad(3) and turned < math.rad(0.3) then
-        return accumX, accumY, lockedTarget, true
-    end
-
-    if commanded > math.rad(3) and turned > math.rad(0.3) then
+    if commanded > math.rad(5) and turned > math.rad(0.5) then
         local r = turned / commanded
-        if r < 0.85 or r > 1.18 then
-            local learned = math.clamp(pxPerRad / r, pxPerRad * 0.2, pxPerRad * 5)
+        if r < 0.7 or r > 1.3 then
+            local learned = math.clamp(pxPerRad / r, pxPerRad * 0.25, pxPerRad * 4)
             sensitivityPxPerRad = math.clamp(learned, 80, 20000)
             Config.SensitivityPxPerRad = sensitivityPxPerRad
             task.defer(saveConfig)
@@ -877,8 +853,9 @@ local function aimLoop(getTargetPos)
         end
     end
 
-    local deadline = os.clock() + math.min(Config.AimMaxTime, 1.5)
-    while alive() and os.clock() < deadline do
+    -- STAGE 2: HARD CAP of 3 correction frames. no time loop, no tracking.
+    for _ = 1, 3 do
+        if not alive() then break end
         local fresh = getTargetPos()
         if fresh then lockedTarget = fresh end
 
@@ -886,16 +863,7 @@ local function aimLoop(getTargetPos)
         local angle = math.sqrt(yaw * yaw + pitch * pitch)
         if angle < tolerance then break end
 
-        local dx = yaw * pxPerRad * 0.6
-        local dy = -pitch * pxPerRad * 0.6
-        local mag = math.sqrt(dx * dx + dy * dy)
-        if mag > Config.AimMaxPixels then
-            local k = Config.AimMaxPixels / mag
-            dx, dy = dx * k, dy * k
-        end
-        mousemoverel(dx, dy)
-        accumX = accumX + dx
-        accumY = accumY + dy
+        push(yaw, pitch, 0.8)
         RS.RenderStepped:Wait()
     end
 
