@@ -237,6 +237,10 @@ local function loadConfig()
 end
 loadConfig()
 
+loadConfig()
+Config.NotificationsEnabled = false
+saveConfig()
+
 -- ========== SHARED STATE ==========
 local lockedGunTarget = nil      -- Q
 local lockedKnifeTarget = nil    -- N
@@ -289,6 +293,57 @@ local function getPing()
     local ok, p = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
     return ok and (p / 1000) or 0
 end
+
+-- ========== MOUSE LOCK (ratchet-proof) ==========
+local lockDepth = 0
+local weLocked = false
+local lockSince = 0
+
+local function mouseAcquire()
+    lockDepth = lockDepth + 1
+    if lockDepth == 1 and UIS.MouseBehavior == Enum.MouseBehavior.Default then
+        weLocked = true
+        lockSince = os.clock()
+        pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.LockCenter end)
+    end
+end
+
+local function mouseRelease(force)
+    lockDepth = force and 0 or math.max(0, lockDepth - 1)
+    if lockDepth == 0 and weLocked then
+        weLocked = false
+        pcall(function()
+            UIS.MouseBehavior = UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+                and Enum.MouseBehavior.LockCurrentPosition
+                or Enum.MouseBehavior.Default
+        end)
+    end
+end
+
+local function fixCursor()
+    lockDepth = 0
+    weLocked = false
+    pcall(function()
+        UIS.MouseBehavior = UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+            and Enum.MouseBehavior.LockCurrentPosition
+            or Enum.MouseBehavior.Default
+    end)
+end
+
+local function withCameraControl(fn)
+    mouseAcquire()
+    RS.RenderStepped:Wait()
+    local ok, err = pcall(fn)
+    mouseRelease()
+    return ok, err
+end
+
+pcall(function() RS:UnbindFromRenderStep("HubMouseHold") end)
+RS:BindToRenderStep("HubMouseHold", Enum.RenderPriority.Camera.Value + 1, function()
+    if weLocked and UIS.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+        UIS.MouseBehavior = Enum.MouseBehavior.LockCenter
+    end
+end)
 
 local function getTargetDistance(player)
     if not player or not player.Character then return math.huge end
@@ -368,6 +423,9 @@ if genv.HubHeartbeatConn then
 end
 genv.HubHeartbeatConn = RS.Heartbeat:Connect(function()
     if not alive() then return end
+    if weLocked and (not cameraBusy or os.clock() - lockSince > 3) then
+        mouseRelease(true)
+    end
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer and p.Character then
             local hrp = p.Character:FindFirstChild("HumanoidRootPart")
@@ -505,52 +563,10 @@ local sensitivityMeasured = false
 
 local function calibrateSensitivity()
     if sensitivityMeasured then return end
-    -- never trust the saved value: a stale/foreign number (e.g. the knife's 1843) breaks the aim gain.
-    -- it's only a fallback until the real measurement below finishes.
-    if Config.SensitivityPxPerRad and Config.SensitivityPxPerRad > 0 then
-        sensitivityPxPerRad = Config.SensitivityPxPerRad
-    end
-    local cam = workspace.CurrentCamera
-    if not cam then return end
-    local ok = pcall(function()
-        local oldBehavior = UIS.MouseBehavior
-        if oldBehavior ~= Enum.MouseBehavior.LockCenter then
-            pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.LockCenter end)
-            RS.RenderStepped:Wait()
-        end
-        RS.RenderStepped:Wait()
-        local beforeCF = cam.CFrame
-        local testPx = 10
-        mousemoverel(testPx, 0)
-        RS.RenderStepped:Wait()
-        RS.RenderStepped:Wait()
-        local afterCF = cam.CFrame
-        mousemoverel(-testPx, 0)
-        RS.RenderStepped:Wait()
-        RS.RenderStepped:Wait()
-        if oldBehavior ~= Enum.MouseBehavior.LockCenter then
-            pcall(function() UIS.MouseBehavior = oldBehavior end)
-        end
-        local dot = math.clamp(beforeCF.LookVector:Dot(afterCF.LookVector), -1, 1)
-        local angle = math.acos(dot)
-        if angle > 1e-4 then
-            sensitivityPxPerRad = testPx / angle
-            sensitivityMeasured = true
-            Config.SensitivityPxPerRad = sensitivityPxPerRad
-            saveConfig()
-            print(string.format("[CORE] Sensitivity measured: %.0f px/rad", sensitivityPxPerRad))
-        else
-            local mds = UIS.MouseDeltaSensitivity
-            if mds and mds > 0 then sensitivityPxPerRad = 400 / mds end
-            sensitivityMeasured = true
-            Config.SensitivityPxPerRad = sensitivityPxPerRad
-            saveConfig()
-            print(string.format("[CORE] Sensitivity fallback: %.0f px/rad", sensitivityPxPerRad))
-        end
-    end)
-    if not ok then
-        sensitivityPxPerRad = 400
-        sensitivityMeasured = true
+    sensitivityMeasured = true
+    local saved = Config.SensitivityPxPerRad
+    if saved and saved >= 100 and saved <= 20000 then
+        sensitivityPxPerRad = saved
     end
 end
 
@@ -794,9 +810,12 @@ local function smoothReturn(accumX, accumY)
     end
 end
 
+local function angleBetween(a, b)
+    return math.acos(math.clamp(a:Dot(b), -1, 1))
+end
+
 local function aimLoop(getTargetPos)
     local cam = workspace.CurrentCamera
-    local pxPerRad = (sensitivityPxPerRad > 0) and sensitivityPxPerRad or 400
     local accumX, accumY = 0, 0
     local tolerance = math.rad(Config.AimToleranceDeg)
 
@@ -807,27 +826,68 @@ local function aimLoop(getTargetPos)
     local initialAngle = math.sqrt(yaw0 * yaw0 + pitch0 * pitch0)
     if initialAngle < tolerance then return accumX, accumY, lockedTarget, true end
 
-    -- N frames for the whole flick. AimSpeed 1.0 -> 8 frames, 0.6 -> 13, 0.3 -> 26
+    local startLook = cam.CFrame.LookVector
+    local pxPerRad = (sensitivityPxPerRad > 50) and sensitivityPxPerRad or 400
+    local commanded = 0
+
     local N = math.clamp(math.floor(8 / math.max(Config.AimSpeed, 0.05)), 3, 120)
     local perFrameAngle = initialAngle / N
 
-    for i = 1, N + 4 do
-        if not alive() then break end
+    for _ = 1, N + 4 do
+        if not alive() then return accumX, accumY, lockedTarget, true end
 
         local fresh = getTargetPos()
         if fresh then lockedTarget = fresh end
 
         local yaw, pitch = getAngularDelta(cam, lockedTarget)
         local angle = math.sqrt(yaw * yaw + pitch * pitch)
-        if angle < tolerance then
-            return accumX, accumY, lockedTarget, true
-        end
+        if angle < tolerance then return accumX, accumY, lockedTarget, true end
 
-        local stepAngle = math.min(perFrameAngle, angle)
-        local scale = stepAngle / angle
-
+        local scale = math.min(perFrameAngle, angle) / angle
         local dx = yaw * pxPerRad * scale
         local dy = -pitch * pxPerRad * scale
+        local mag = math.sqrt(dx * dx + dy * dy)
+        if mag > Config.AimMaxPixels then
+            local k = Config.AimMaxPixels / mag
+            dx, dy, mag = dx * k, dy * k, mag * k
+        end
+        mousemoverel(dx, dy)
+        accumX = accumX + dx
+        accumY = accumY + dy
+        commanded = commanded + mag / pxPerRad
+        RS.RenderStepped:Wait()
+    end
+
+    RS.RenderStepped:Wait()
+    local turned = angleBetween(startLook, cam.CFrame.LookVector)
+
+    if commanded > math.rad(3) and turned < math.rad(0.3) then
+        return accumX, accumY, lockedTarget, true
+    end
+
+    if commanded > math.rad(3) and turned > math.rad(0.3) then
+        local r = turned / commanded
+        if r < 0.85 or r > 1.18 then
+            local learned = math.clamp(pxPerRad / r, pxPerRad * 0.2, pxPerRad * 5)
+            sensitivityPxPerRad = math.clamp(learned, 80, 20000)
+            Config.SensitivityPxPerRad = sensitivityPxPerRad
+            task.defer(saveConfig)
+            print(string.format("[CORE] gain corrected: %.0f -> %.0f px/rad", pxPerRad, sensitivityPxPerRad))
+            pxPerRad = sensitivityPxPerRad
+        end
+    end
+
+    local deadline = os.clock() + math.min(Config.AimMaxTime, 1.5)
+    while alive() and os.clock() < deadline do
+        local fresh = getTargetPos()
+        if fresh then lockedTarget = fresh end
+
+        local yaw, pitch = getAngularDelta(cam, lockedTarget)
+        local angle = math.sqrt(yaw * yaw + pitch * pitch)
+        if angle < tolerance then break end
+
+        local dx = yaw * pxPerRad * 0.6
+        local dy = -pitch * pxPerRad * 0.6
         local mag = math.sqrt(dx * dx + dy * dy)
         if mag > Config.AimMaxPixels then
             local k = Config.AimMaxPixels / mag
@@ -864,6 +924,7 @@ local function flickInner()
     local char = LocalPlayer.Character
     if not char then return end
     local hasGun = forceEquipGun()
+    if not hasGun then task.wait(0.05); hasGun = forceEquipGun() end
     if hasGun then task.wait(0.05) end
 
     local function getTargetPos()
@@ -929,10 +990,21 @@ local function flickInner()
 end
 
 local function flickToMurderer()
-    if not Config.Enabled or isFlicking or cameraBusy then return end
+    if not Config.Enabled or isFlicking then return end
+
+    -- a knife flick may still be returning: wait a bit instead of silently dropping
+    local t0 = os.clock()
+    while cameraBusy and os.clock() - t0 < 0.6 do RS.Heartbeat:Wait() end
+    if cameraBusy then return end
+
     isFlicking = true
     cameraBusy = true
-    local ok, err = pcall(flickInner)
+    local ok, err
+    if Config.VisualFlick then
+        ok, err = withCameraControl(flickInner)
+    else
+        ok, err = pcall(flickInner)
+    end
     isFlicking = false
     cameraBusy = false
     if not ok then warn("[CORE] FLICK: " .. tostring(err)) end
@@ -1295,18 +1367,15 @@ local function doFlick(targetPoint)
     cameraBusy = true
 
     task.spawn(function()
-        local oldBehavior = UIS.MouseBehavior
+        mouseAcquire()
         local ok, err = pcall(function()
             local cam = WS.CurrentCamera
             if not cam then return end
 
             local pxPerRad = Config.KnifeSensitivityPxPerRad
             local tol = math.rad(Config.KnifeAimToleranceDeg)
-
-            -- duration in seconds, not frames
             local duration = math.clamp(0.09 / math.max(Config.KnifeAimSpeed, 0.05), 0.05, 0.4)
 
-            pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.LockCenter end)
             RS.RenderStepped:Wait()
 
             local accumX, accumY = 0, 0
@@ -1350,7 +1419,6 @@ local function doFlick(targetPoint)
                 if timeLeft <= 0 then break end
             end
 
-            -- camera return (KnifeAutoReturn = false: camera stays where the flick left it)
             if Config.KnifeAutoReturn and (accumX ~= 0 or accumY ~= 0) then
                 local delay = (Config.KnifeReturnDelay + math.random(0, math.max(0, math.floor(Config.KnifeReturnRandomDelayMs)))) / 1000
                 if delay > 0 then task.wait(delay) end
@@ -1386,7 +1454,6 @@ local function doFlick(targetPoint)
                     cy = cy + sy
                 end
 
-                -- close the remainder exactly
                 local fx, fy = targetX - cx, targetY - cy
                 if math.abs(fx) > 0.01 or math.abs(fy) > 0.01 then
                     mousemoverel(fx, fy)
@@ -1394,7 +1461,7 @@ local function doFlick(targetPoint)
             end
         end)
 
-        pcall(function() UIS.MouseBehavior = oldBehavior end)
+        mouseRelease()
         cameraBusy = false
         if not ok then warn("[KNIFE FLICK] " .. tostring(err)) end
     end)
@@ -2164,9 +2231,8 @@ local function fullUnload()
         if cam and miscPrev.fov then cam.FieldOfView = MISC_DEFAULT_FOV end
     end)
 
-    if wasBusy then
-        pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.Default end)
-    end
+    pcall(function() RS:UnbindFromRenderStep("HubMouseHold") end)
+    mouseRelease(true)
 
     pcall(function() if MainGui then MainGui:Destroy() end end)
     pcall(function()
@@ -2849,6 +2915,8 @@ local function createMainGUI()
         task.wait(1)
         if genv.HubCleanup then pcall(genv.HubCleanup) end
     end)
+
+    addBtn("🖱️ FIX CURSOR", function() fixCursor() end)
 
     addBindBtn("flick")
 
