@@ -1,4 +1,4 @@
---[[
+    --[[
     ║  MM2 HUB — GUN (Flick To Murderer) + KNIFE v2 · MERGED                    ║
     ║  • ONE namecall hook (KnifeThrown + Shoot)                                ║
     ║  • ONE Heartbeat tracker (MotionData)                                     ║
@@ -106,7 +106,12 @@ local Config = {
     EquipTimeout = 0.30,
     EnvCheck = true,
     RaiseOnFall = true,
+    LastVisibleExpire = 3.0,
+    LastSeenMargin = 1.2,
     LastVisible = false,
+    PeekPredict = true,
+    PeekWindow = 0.30,
+    GunWaitReappear = 1.0,
     WallOffset = 0.40,
     FallRaise = 2.50,
     RayCheckRange = 9.0,
@@ -136,6 +141,9 @@ local Config = {
     MiscJumpValue = 51,
     MiscFov = false,
     MiscFovValue = 90,
+    HubOpenKey = "",
+    HubIconSize = 28,
+    HubIconCorner = "BR",
     -- shared blacklist (gun random mode + all knife targeting)
     Blacklist = {},
 
@@ -146,11 +154,20 @@ local Config = {
     KnifeAimHeight = 2.0,
     KnifeMaxDrop = 6,
     KnifeMaxRise = 7,
+    KnifeJumpPredict = true,
+    KnifeJumpAimOffset = 0.2,
+    KnifeNeckUp = 1.5,
+    KnifeKneeDown = 1.5,
     KnifeLagComp = 0.12,
     KnifeLeadScale = 0.85,
     KnifeMaxDistance = 70,
     KnifeWallCheck = true,
     KnifeWallSkip = false,          -- true: skip throw redirect when walled; false: aim just before the wall
+    KnifeLastVisible = false,
+    KnifeLastVisibleExpire = 3.0,
+    KnifePeekPredict = true,
+    KnifePeekWindow = 0.30,
+    KnifeLastSeenMargin = 1.2,
     KnifeESP = true,
     KnifeAimSpeed = 0.9,
     KnifeReturnSpeed = 100,
@@ -172,6 +189,35 @@ local Config = {
     KnifeLockKey = "N",
     KnifeLockRadius = 180,
     KnifeLockMaxDist = 200,
+    AutoDodge = false,
+    AutoDodgeKey = "",
+    AutoDodgeDist = 25,
+    AutoDodgeImpulse = 28,
+    AutoDodgeDuration = 0.12,
+    AutoDodgeCooldown = 0.5,
+    AutoDodgeHitbox = 2.0,
+    AutoDodgeMaxTime = 0.5,
+    AutoDodgeJumpClearance = 6.0,
+    AutoDodgeStrafeDist = 6.0,
+    AutoDodgePitDepth = 8.0,
+    AutoDodgeUseJump = true,
+    AutoDodgeAwayFromMurderer = true,
+    AutoDodgeRange = 80,
+    AutoDodgeDashSpeed = 40,
+    AutoDodgeDashTime = 0.14,
+    AutoDodgeMargin = 0.6,
+    AutoDodgeLatencyExtra = 0.04,
+    AutoDodgeLead = 0.30,
+    AutoDodgeKnifeR = 0.7,
+    AutoDodgeDebug = false,
+    AutoDodgeDryRun = false,
+    AutoDodgeJumpRisk = true,
+    AutoDodgeMode = "BACK",
+    AutoDodgeReact = 0.09,
+    AutoDodgeHold = 0.26,
+    AutoDodgeBlockTime = 0.40,
+    AutoDodgeRamp = 0.05,
+    AutoDodgeAccel = 60,
 }
 
 local function saveConfig()
@@ -248,6 +294,9 @@ local cameraBusy = false         -- shared: only one camera flick at a time
 local isFlicking = false
 local internalFire = false
 local cachedMurderer = nil
+local hubMenuToggle = nil   -- set by createMainGUI, called by the combo/key in setupKeybind
+local toggleAutoDodge = nil   -- set by the auto-dodge module, called by AutoDodgeKey in setupKeybind
+local MISC_DEFAULT_SPEED = 16
 
 -- ========== HELPERS ==========
 local function getSafeParent()
@@ -377,12 +426,13 @@ local function saveBlacklist()
     end
 end
 
--- Raycast helpers (players' bodies are never walls)
 local function buildCharFilter()
     local f = {}
     for _, pl in ipairs(Players:GetPlayers()) do
         if pl.Character then f[#f + 1] = pl.Character end
     end
+    local esp = WS:FindFirstChild("FlickESP")
+    if esp then f[#f + 1] = esp end
     return f
 end
 
@@ -390,9 +440,9 @@ local function makeRayParams(forLineOfSight)
     local rp = RaycastParams.new()
     rp.FilterType = Enum.RaycastFilterType.Exclude
     rp.FilterDescendantsInstances = buildCharFilter()
+    rp.RespectCanCollide = true
     if forLineOfSight then
         rp.IgnoreWater = true
-        rp.RespectCanCollide = true
     end
     return rp
 end
@@ -406,12 +456,21 @@ local function samplePosition(part)
     local now = tick()
     local m = MotionData[part]
     if not m then
-        m = { hist = {} }
+        m = { hist = {}, jumps = {}, lastVy = 0 }
         MotionData[part] = m
     end
     local hist = m.hist
-    hist[#hist + 1] = { p = part.Position, t = now, v = part.AssemblyLinearVelocity }
-    while #hist > 0 and now - hist[1].t > 0.4 do
+    local vel = part.AssemblyLinearVelocity
+    hist[#hist + 1] = { p = part.Position, t = now, v = vel }
+
+    if m.lastVy < 15 and vel.Y > 30 then
+        local j = m.jumps
+        j[#j + 1] = { t = now, v = vel.Y }
+        while #j > 6 do table.remove(j, 1) end
+    end
+    m.lastVy = vel.Y
+
+    while #hist > 0 and now - hist[1].t > 1.6 do
         table.remove(hist, 1)
     end
     return m
@@ -423,7 +482,7 @@ if genv.HubHeartbeatConn then
 end
 genv.HubHeartbeatConn = RS.Heartbeat:Connect(function()
     if not alive() then return end
-    if weLocked and (not cameraBusy or os.clock() - lockSince > 3) then
+    if weLocked and (not cameraBusy or os.clock() - lockSince > 8) then
         mouseRelease(true)
     end
     for _, p in ipairs(Players:GetPlayers()) do
@@ -570,6 +629,230 @@ local function calibrateSensitivity()
     end
 end
 
+-- ========== LOS: BODY-PART SCAN + LAST VISIBLE CACHE (gun + knife) ==========
+
+
+-- priority order, first clear one wins. R15 + R6 names (missing ones are skipped)
+local LOS_PARTS = {
+    "HumanoidRootPart", "Head",
+    "UpperTorso", "Torso", "LowerTorso",
+    "LeftUpperArm", "RightUpperArm", "Left Arm", "Right Arm",
+    "LeftHand", "RightHand",
+    "LeftFoot", "RightFoot", "Left Leg", "Right Leg",
+}
+
+local function gunLosOrigin()
+    local char = LocalPlayer.Character
+    local head = char and char:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then return head.Position end
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hrp then return hrp.Position end
+    local cam = Workspace.CurrentCamera
+    return cam and cam.CFrame.Position or nil
+end
+
+local function clearTo(origin, p, params)
+    local d = p.Position - origin
+    local mag = d.Magnitude
+    if mag < 0.5 then return true end
+    local hit = Workspace:Raycast(origin, d, params)
+    return hit == nil or hit.Distance >= mag - 0.3
+end
+
+local function scanVisible(origin, char, params, prefer)
+    if not char then return nil end
+    if prefer then
+        local p = char:FindFirstChild(prefer)
+        if p and p:IsA("BasePart") and clearTo(origin, p, params) then return p, p.Position end
+    end
+    for i = 1, #LOS_PARTS do
+        local name = LOS_PARTS[i]
+        if name ~= prefer then
+            local p = char:FindFirstChild(name)
+            if p and p:IsA("BasePart") and clearTo(origin, p, params) then return p, p.Position end
+        end
+    end
+    return nil
+end
+
+local function gunCanSee(origin, hrp, params)
+    return scanVisible(origin, hrp.Parent, params) ~= nil
+end
+
+-- ===== LOS CORE =====
+local gunAimState = "live"
+
+local function clearToPos(origin, pos, params)
+    local d = pos - origin
+    local mag = d.Magnitude
+    if mag < 0.5 then return true end
+    local hit = Workspace:Raycast(origin, d, params)
+    return hit == nil or hit.Distance >= mag - 0.3
+end
+
+local PEEK_STEP = 0.03
+local function peekPoint(origin, hrp, params, window, extraSteps, offset)
+    offset = offset or Vector3.zero
+    local now = tick()
+    local pos = hrp.Position
+    local m = MotionData[hrp]
+
+    local v = (m and #m.hist >= 3) and regressVelocity(m.hist, now, pos, 0, 0.12) or Vector3.zero
+    if v.Magnitude < 0.01 then
+        local av = hrp.AssemblyLinearVelocity
+        v = Vector3.new(av.X, 0, av.Z)
+    end
+    if v.Magnitude < 3 then return nil end
+    if v.Magnitude > 24 then v = v.Unit * 24 end
+
+    local steps = math.max(1, math.floor(window / PEEK_STEP))
+    local first
+    for i = 1, steps do
+        local aim = pos + v * (i * PEEK_STEP) + offset
+        if clearToPos(origin, aim, params) and clearToPos(pos + offset, aim, params) then
+            first = i
+            break
+        end
+    end
+    if not first then return nil end
+
+    local i = math.min(steps, first + (extraSteps or 0))
+    return pos + v * (i * PEEK_STEP) + offset, i * PEEK_STEP
+end
+
+-- Pushes a last-seen point back toward where the target was COMING FROM (their own
+-- recent motion direction), not just off the wall normal. Verified clear each try.
+-- Shared by gun (#1) and knife (#5/#6) so both get the same "before the wall" behavior.
+local function pushOffWall(origin, hrp, point, margin, params)
+    if margin <= 0 then return point end
+    local m = MotionData[hrp]
+    local dir
+    if m and #m.hist >= 2 then
+        for i = #m.hist, 2, -1 do
+            local dv = m.hist[i].p - m.hist[i - 1].p
+            if dv.Magnitude > 0.05 then dir = -dv.Unit break end
+        end
+    end
+    if not dir then
+        local toOrigin = origin - point
+        local flat = Vector3.new(toOrigin.X, 0, toOrigin.Z)
+        if flat.Magnitude < 0.1 then return point end
+        dir = flat.Unit
+    end
+    for _, k in ipairs({ 1, 0.6, 0.3 }) do
+        local cand = point + dir * (margin * k)
+        if clearToPos(origin, cand, params) then return cand end
+    end
+    return point
+end
+
+local GunSeen   = setmetatable({}, { __mode = "k" })
+local KnifeSeen = setmetatable({}, { __mode = "k" })
+
+local function seenFresh(cache, player, expire)
+    local e = cache[player]
+    if not e then return nil end
+    if e.char ~= player.Character or tick() - e.t > expire then
+        cache[player] = nil
+        return nil
+    end
+    return e
+end
+local function gunSeenFresh(player)   return seenFresh(GunSeen,   player, Config.LastVisibleExpire or 3) end
+local function knifeSeenFresh(player) return seenFresh(KnifeSeen, player, Config.KnifeLastVisibleExpire or 3) end
+local lastSeenFresh = gunSeenFresh
+
+local function recordSeen(cache, p, char, hrp, now)
+    local e = cache[p]
+    if e and e.char == char then
+        e.root, e.t = hrp.Position, now
+    else
+        cache[p] = { root = hrp.Position, t = now, char = char }
+    end
+end
+
+task.spawn(function()
+    while alive() do
+        task.wait(0.04)
+        if not alive() then break end
+        local gunOn, knifeOn = Config.LastVisible, Config.KnifeLastVisible
+        if not (gunOn or knifeOn) then continue end
+
+        local gOrigin = gunOn and gunLosOrigin() or nil
+        local kOrigin = nil
+        if knifeOn then
+            local c = LocalPlayer.Character
+            local r = c and c:FindFirstChild("HumanoidRootPart")
+            kOrigin = r and r.Position
+        end
+
+        local params = makeRayParams(true)
+        local now = tick()
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then
+                local char = p.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp and isAlive(p) then
+                    if gOrigin then
+                        if scanVisible(gOrigin, char, params) then
+                            recordSeen(GunSeen, p, char, hrp, now)
+                        else
+                            gunSeenFresh(p)
+                        end
+                    end
+                    if kOrigin then
+                        if scanVisible(kOrigin, char, params) then
+                            recordSeen(KnifeSeen, p, char, hrp, now)
+                        else
+                            knifeSeenFresh(p)
+                        end
+                    end
+                else
+                    GunSeen[p] = nil
+                    KnifeSeen[p] = nil
+                end
+            end
+        end
+    end
+end)
+
+local function gunResolveSight(player, char, aimPartName)
+    local wall, lastVis, peek = Config.WallCheck, Config.LastVisible, Config.PeekPredict
+    if not (wall or lastVis or peek) then return "live" end
+
+    local origin = gunLosOrigin()
+    if not origin or not char then return "live" end
+
+    local params = makeRayParams(true)
+    local part, pos = scanVisible(origin, char, params, aimPartName)
+    if part then
+        if part.Name == aimPartName then return "live" end
+        return "part", pos
+    end
+
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if peek and hrp then
+        local aimPart = char:FindFirstChild(aimPartName)
+        local off = aimPart and (aimPart.Position - hrp.Position) or Vector3.zero
+        local pp = peekPoint(origin, hrp, params, Config.PeekWindow or 0.3, 0, off)
+        if pp then return "peek", pp end
+    end
+
+    if lastVis then
+        local e = gunSeenFresh(player)
+        if e then
+            local pt = pushOffWall(origin, hrp, e.root, Config.LastSeenMargin or 1.2, params)
+            if clearToPos(origin, pt, params) then
+                return "last", pt
+            end
+            -- pushed point still clipped: nothing clear to aim at, fall through
+        end
+    end
+
+    if wall then return "skip" end
+    return "live"
+end
+
 -- ========== GUN: target selection ==========
 local function isTargetShootable(player)
     if not isAlive(player) or isBlacklisted(player) then return false end
@@ -577,17 +860,9 @@ local function isTargetShootable(player)
     if Config.RandomWallCheck then
         local hrp = player.Character:FindFirstChild("HumanoidRootPart")
         if not hrp then return false end
-        local origin = workspace.CurrentCamera.CFrame.Position
-        local dir = hrp.Position - origin
-        if dir.Magnitude > 0.1 then
-            local params = RaycastParams.new()
-            params.FilterType = Enum.RaycastFilterType.Exclude
-            local filter = {}
-            if LocalPlayer.Character then table.insert(filter, LocalPlayer.Character) end
-            table.insert(filter, player.Character)
-            params.FilterDescendantsInstances = filter
-            if workspace:Raycast(origin, dir, params) then return false end
-        end
+        local origin = gunLosOrigin() or workspace.CurrentCamera.CFrame.Position
+        if gunCanSee(origin, hrp, makeRayParams(true)) then return true end
+        return Config.LastVisible and lastSeenFresh(player) ~= nil
     end
     return true
 end
@@ -696,6 +971,28 @@ end
 
 local function getPredictedPosition(part)
     if not part then return nil end
+
+    gunAimState = "live"
+    local char = part.Parent
+    local player = char and Players:GetPlayerFromCharacter(char)
+    if player then
+        local state, pos = gunResolveSight(player, char, part.Name)
+        if state == "skip" then
+            gunAimState = "skip"
+            return nil
+        elseif state == "part" then
+            gunAimState = "part"
+            return pos
+        elseif state == "peek" then
+            gunAimState = "peek"
+            return pos
+        elseif state == "last" then
+            gunAimState = "last"
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            return pos + (hrp and (part.Position - hrp.Position) or Vector3.zero)
+        end
+    end
+
     if not Config.PredictEnabled then return part.Position end
     local vel = getSmoothedVelocity(part)
     if not vel then return part.Position end
@@ -724,33 +1021,21 @@ local function getAngularDelta(cam, targetPos)
 end
 
 local function adjustTargetForEnvironment(shootOrigin, targetPos, murdererChar)
-    if not Config.EnvCheck then return targetPos, false end
+    if gunAimState ~= "live" then return targetPos, false end
+    if not Config.EnvCheck or not Config.RaiseOnFall then return targetPos, false end
+
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     local filter = {}
     if LocalPlayer.Character then table.insert(filter, LocalPlayer.Character) end
     if murdererChar then table.insert(filter, murdererChar) end
     params.FilterDescendantsInstances = filter
-    local result = targetPos
-    local adjusted = false
-    if Config.LastVisible then
-        local dir = targetPos - shootOrigin
-        if dir.Magnitude > 0.5 then
-            local ray = workspace:Raycast(shootOrigin, dir, params)
-            if ray then
-                result = shootOrigin + dir.Unit * math.max(0.5, ray.Distance - Config.WallOffset)
-                adjusted = true
-            end
-        end
+
+    local downRay = workspace:Raycast(targetPos, Vector3.new(0, -Config.RayCheckRange, 0), params)
+    if downRay and downRay.Distance < 2.5 then
+        return targetPos + Vector3.new(0, math.max(Config.FallRaise, 2.5 - downRay.Distance), 0), true
     end
-    if Config.RaiseOnFall then
-        local downRay = workspace:Raycast(result, Vector3.new(0, -Config.RayCheckRange, 0), params)
-        if downRay and downRay.Distance < 2.5 then
-            result = result + Vector3.new(0, math.max(Config.FallRaise, 2.5 - downRay.Distance), 0)
-            adjusted = true
-        end
-    end
-    return result, adjusted
+    return targetPos, false
 end
 
 local function applySelfVelocityComp(pos)
@@ -763,20 +1048,58 @@ local function applySelfVelocityComp(pos)
     return pos + myVel * (getPing() * 0.5)
 end
 
+-- shared return used by gun AND knife: glides back over `duration` seconds, lands exactly on target
+local function glideBack(targetX, targetY, duration, jitterPx)
+    local sentX, sentY = 0, 0
+    local start = os.clock()
+
+    while alive() do
+        RS.RenderStepped:Wait()
+        local t = math.clamp((os.clock() - start) / duration, 0, 1)
+
+        local sx, sy
+        if t >= 1 then
+            sx, sy = targetX - sentX, targetY - sentY
+        else
+            sx, sy = targetX * t - sentX, targetY * t - sentY
+            if jitterPx > 0.01 then
+                sx = sx + (math.random() * 2 - 1) * jitterPx
+                sy = sy + (math.random() * 2 - 1) * jitterPx
+            end
+        end
+
+        -- whole pixels only; the remainder carries into the next frame so nothing is lost
+        sx, sy = math.floor(sx + 0.5), math.floor(sy + 0.5)
+        if sx ~= 0 or sy ~= 0 then
+            mousemoverel(sx, sy)
+            sentX, sentY = sentX + sx, sentY + sy
+        end
+        if t >= 1 then break end
+    end
+
+    -- keep the mouse lock until the camera has eaten the last delta
+    RS.RenderStepped:Wait()
+    RS.RenderStepped:Wait()
+end
+
 local function smoothReturn(accumX, accumY)
     if not Config.ReturnCamera then return end
     if accumX == 0 and accumY == 0 then return end
 
-    -- instant return: ONE mouse move, tiny randomness (capped at 20px)
-    local rx = math.floor(math.min(Config.ReturnRandomPxX or 0, 20))
-    local ry = math.floor(math.min(Config.ReturnRandomPxY or 0, 20))
+    -- RETURN DELAY (+ random extra)
+    local delay = (Config.ReturnDelay + math.random(0, math.max(0, math.floor(Config.ReturnRandomDelayMs)))) / 1000
+    if delay > 0 then task.wait(delay) end
+
+    -- where the camera lands (random px offset is YOUR slider, 0 = back exactly where it started)
+    local rx = math.max(0, math.floor(Config.ReturnRandomPxX))
+    local ry = math.max(0, math.floor(Config.ReturnRandomPxY))
     local tx = -accumX + math.random(-rx, rx)
     local ty = -accumY + math.random(-ry, ry)
-    mousemoverel(tx, ty)
 
-    -- keep the mouse lock alive until the camera has consumed the delta
-    RS.RenderStepped:Wait()
-    RS.RenderStepped:Wait()
+    -- RETURN SPEED -> seconds: 120 = 0.06s, 60 = 0.11s, 25 = 0.27s, 12 = 0.56s, 6 = 1.1s
+    local duration = math.clamp(400 / math.max(Config.ReturnSpeed, 3) / 60, 0.03, 2)
+
+    glideBack(tx, ty, duration, math.clamp(Config.ReturnJitter or 0, 0, 1) * 0.8)
 end
 
 local function angleBetween(a, b)
@@ -932,7 +1255,14 @@ local function flickInner()
         smoothReturn(accumX, accumY)
         return
     end
-    local freshTarget = getTargetPos() or lockedTarget
+    local freshTarget = getTargetPos()
+    if not freshTarget then
+        if Config.WallCheck and gunAimState == "skip" then
+            smoothReturn(accumX, accumY)
+            return
+        end
+        freshTarget = lockedTarget
+    end
     freshTarget = adjustTargetForEnvironment(cam.CFrame.Position, freshTarget, murderer.Character)
     freshTarget = applySelfVelocityComp(freshTarget)
     local snapYaw, snapPitch = getAngularDelta(cam, freshTarget)
@@ -957,8 +1287,25 @@ local function flickInner()
     smoothReturn(accumX, accumY)
 end
 
+local function gunHasShot()
+    local t = cachedMurderer
+    local ch = t and t.Character
+    if not ch then return false end
+    local tp = ch:FindFirstChild(Config.TargetPart) or ch:FindFirstChild("HumanoidRootPart")
+    return tp ~= nil and getPredictedPosition(tp) ~= nil
+end
+
 local function flickToMurderer()
     if not Config.Enabled or isFlicking then return end
+
+    if Config.WallCheck and (Config.GunWaitReappear or 0) > 0 and not gunHasShot() then
+        isFlicking = true
+        local deadline = os.clock() + Config.GunWaitReappear
+        while alive() and os.clock() < deadline and not gunHasShot() do RS.Heartbeat:Wait() end
+        local ready = gunHasShot()
+        isFlicking = false
+        if not ready then return end
+    end
 
     -- a knife flick may still be returning: wait a bit instead of silently dropping
     local t0 = os.clock()
@@ -990,6 +1337,7 @@ local function testFire()
     local tp = murderer.Character:FindFirstChild("HumanoidRootPart")
     if not tp then return end
     local targetPos = getPredictedPosition(tp)
+    if not targetPos then print("[CORE] TEST: blocked") return end
     local muzzlePos, muzzleSource = getMuzzlePosition(targetPos)
     if not muzzlePos then print("[CORE] TEST: no muzzle") return end
     local A_1 = CFrame.lookAt(muzzlePos, targetPos)
@@ -1060,29 +1408,179 @@ local function segmentBlocked(from, to, params)
     return false, nil
 end
 
--- A target is visible if its root OR its neck point has a clear line from `from`.
 local function knifeCanSee(from, part, params)
-    local pos = part.Position
-    local head = pos + Vector3.new(0, math.clamp(Config.KnifeAimHeight, 0.8, 2.0), 0)
-    if not segmentBlocked(from, pos, params) then return true end
-    if not segmentBlocked(from, head, params) then return true end
+    local char = part.Parent
+    if scanVisible(from, char, params) then return true end
+    local pl = char and Players:GetPlayerFromCharacter(char)
+    if Config.KnifeLastVisible and pl and knifeSeenFresh(pl) then return true end
+    if Config.KnifePeekPredict then
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp and peekPoint(from, hrp, params, Config.KnifePeekWindow or 0.3, 1, Vector3.zero) then
+            return true
+        end
+    end
     return false
 end
 
 -- Applies KnifeWallCheck to the final aim point.
 -- returns point, blocked, skip
-local function resolveKnifeWalls(origin, point, pos, headOff)
+local function resolveKnifeWalls(origin, point, pos, headOff, center, up, down)
     if not Config.KnifeWallCheck then return point, false, false end
     local params = makeRayParams(true)
     local isBlocked, hit = segmentBlocked(origin, point, params)
     if not isBlocked then return point, false, false end
-    -- predicted point is behind a wall: is the target's current neck visible?
+
+    center = center or pos
+    up   = up   or Config.KnifeNeckUp or 1.5
+    down = down or Config.KnifeKneeDown or 1.5
+    local order
+    if hit and hit.Normal.Y > 0.5 then
+        order = { 0, up * 0.5, up }
+    elseif hit and hit.Normal.Y < -0.5 then
+        order = { 0, -down * 0.5, -down }
+    else
+        order = { 0, up * 0.5, -down * 0.5, up, -down }
+    end
+    for _, off in ipairs(order) do
+        local cand = Vector3.new(point.X, center.Y + off, point.Z)
+        if not segmentBlocked(origin, cand, params) then
+            return cand, false, false
+        end
+    end
+
     local neck = pos + Vector3.new(0, headOff, 0)
     if not segmentBlocked(origin, neck, params) then return neck, false, false end
     if Config.KnifeWallSkip then return point, true, true end
-    -- aim just before the wall
     local dir = point - origin
     return origin + dir.Unit * math.max(0.5, hit.Distance - 1), true, false
+end
+
+-- ========== KNIFE: jump helpers ==========
+local KJ = {}
+
+function KJ.rhythm(m, now)
+    local j = m.jumps
+    local n = j and #j or 0
+    if n < 3 then return nil end
+    if now - j[n].t > 1.2 then return nil end
+    local sum, cnt = 0, 0
+    for i = n, 2, -1 do
+        local gap = j[i].t - j[i - 1].t
+        if gap > 1.4 or gap < 0.3 then break end
+        sum = sum + gap
+        cnt = cnt + 1
+    end
+    if cnt < 2 then return nil end
+    local v = 0
+    for i = n - cnt, n do v = v + j[i].v end
+    return sum / cnt, v / (cnt + 1), j[n].t
+end
+
+function KJ.sim(y, v, T, floorH, ceilH, g, jump, startDelay)
+    local left = T
+    if startDelay and jump then
+        if left <= startDelay then return floorH end
+        left = left - startDelay
+        y, v = floorH, jump.v
+    end
+    for _ = 1, 5 do
+        local disc = v * v + 2 * g * (y - floorH)
+        local tLand = (v + math.sqrt(math.max(disc, 0))) / g
+        if left <= tLand then
+            local yy = y + v * left - 0.5 * g * left * left
+            return math.min(math.max(yy, floorH), ceilH)
+        end
+        if not jump then return floorH end
+        left = left - tLand
+        if left <= jump.rest then return floorH end
+        left = left - jump.rest
+        y, v = floorH, jump.v
+    end
+    return floorH
+end
+
+-- ========== KNIFE: body profile (per target, offsets relative to HumanoidRootPart centre) ==========
+local REF_BODY_H = 5.0
+
+function KJ.profile(char, hrp, hum, m)
+    local now = tick()
+    local c = m and m.prof
+    if c and c.char == char then
+        if now - c.t < 1.5 or math.abs(hrp.AssemblyLinearVelocity.Y) > 3 then return c end
+    end
+
+    local cy = hrp.Position.Y
+    local hrpHalf = hrp.Size.Y / 2
+    local isR15 = hum.RigType == Enum.HumanoidRigType.R15
+
+    local headC, top
+    local head = char:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then
+        headC = head.Position.Y - cy
+        top = headC + head.Size.Y / 2
+    else
+        headC, top = 1.5 * hrpHalf, 2.0 * hrpHalf
+    end
+
+    local bottom
+    for _, n in ipairs(isR15 and { "LeftFoot", "RightFoot" } or { "Left Leg", "Right Leg" }) do
+        local p = char:FindFirstChild(n)
+        if p and p:IsA("BasePart") then
+            local b = (p.Position.Y - p.Size.Y / 2) - cy
+            if not bottom or b < bottom then bottom = b end
+        end
+    end
+    if not bottom then
+        bottom = -(isR15 and (hum.HipHeight + hrpHalf) or 3 * hrpHalf)
+    end
+    bottom = math.min(bottom, -0.5)
+    top = math.max(top, 0.5)
+
+    local scale = math.clamp((top - bottom) / REF_BODY_H, 0.4, 2.5)
+    local standH = isR15 and (hum.HipHeight + hrpHalf) or -bottom
+
+    local prof = {
+        t = now,
+        char = char,
+        scale = scale,
+        top = top,
+        headC = math.max(headC, 0.3),
+        kneeD = math.max(-bottom * 0.65, 0.3),
+        standH = standH,
+    }
+    if m then
+        if not m.prof then
+            print(string.format("[KNIFE] profile %s %s: scale %.2f  head +%.2f  knee -%.2f  standH %.2f",
+                char.Name, isR15 and "R15" or "R6", scale, prof.headC, prof.kneeD, standH))
+        end
+        m.prof = prof
+    end
+    return prof
+end
+
+local function knifeHiddenAim(target, origin, params, headOff)
+    local char = target.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+
+    if Config.KnifePeekPredict then
+        local pp = peekPoint(origin, hrp, params, Config.KnifePeekWindow or 0.3, 1, Vector3.new(0, headOff, 0))
+        if pp then return pp, { t = 0, vy = 0, blocked = false, state = "peek" } end
+    end
+
+    if Config.KnifeLastVisible then
+        local e = knifeSeenFresh(target)
+        if e then
+            local base = e.root + Vector3.new(0, headOff, 0)
+            local point = pushOffWall(origin, hrp, base, Config.KnifeLastSeenMargin or 1.2, params)
+            if clearToPos(origin, point, params) then
+                return point, { t = 0, vy = 0, blocked = true, state = "last" }
+            end
+            -- still clipped even pushed back: fall through to normal wall-check path below
+        end
+    end
+
+    return nil
 end
 
 -- ========== KNIFE: prediction ==========
@@ -1096,14 +1594,27 @@ local function getKnifePredictedPos(target, originPos)
     local pos = part.Position
     local myChar = LocalPlayer.Character
     local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    local headOff = math.clamp(Config.KnifeAimHeight, 0.8, 2.0)
+    local m = MotionData[part]
+    local prof = KJ.profile(target.Character, part, hum, m)
+
+    local up   = math.min((Config.KnifeNeckUp or 1.5) * prof.scale, prof.headC)
+    local down = math.min((Config.KnifeKneeDown or 1.5) * prof.scale, prof.kneeD)
+    local headOff = math.clamp(math.clamp(Config.KnifeAimHeight, 0.8, 2.0) * prof.scale, -down, up)
+
     local ping = Config.KnifePingComp and getPing() * 0.5 or 0
     local origin = originPos or (myHRP and myHRP.Position) or pos
 
-    local m = MotionData[part]
+    if Config.KnifeLastVisible or Config.KnifePeekPredict then
+        local losParams = makeRayParams(true)
+        if not scanVisible(origin, target.Character, losParams) then
+            local p, info = knifeHiddenAim(target, origin, losParams, headOff)
+            if p then return p, info end
+        end
+    end
+
     if not m or #m.hist < 3 then
         local point = pos + Vector3.new(0, headOff, 0)
-        local p2, blocked, skip = resolveKnifeWalls(origin, point, pos, headOff)
+        local p2, blocked, skip = resolveKnifeWalls(origin, point, pos, headOff, nil, up, down)
         if skip then return nil, { blocked = true, skipped = true } end
         return p2, { t = 0, vy = 0, blocked = blocked, state = "ground" }
     end
@@ -1132,7 +1643,7 @@ local function getKnifePredictedPos(target, originPos)
         t = (basePos + horiz - origin).Magnitude / speed + ping
     end
 
-    -- 2. VERTICAL (floor / ceiling aware)
+    -- 2. VERTICAL (floor / ceiling aware, body-band aim, spam-jump aware)
     local g = WS.Gravity
     if g <= 0 then g = 196.2 end
 
@@ -1142,46 +1653,64 @@ local function getKnifePredictedPos(target, originPos)
     end
     vy = math.clamp(vy, -150, 150)
 
-    local airborne = (hum.FloorMaterial == Enum.Material.Air) or math.abs(vy) > 5
-
     local geo = makeRayParams(false)
+    local px, pz = basePos.X + horiz.X, basePos.Z + horiz.Z
 
-    local groundHit = WS:Raycast(Vector3.new(basePos.X + horiz.X, pos.Y + 2, basePos.Z + horiz.Z), Vector3.new(0, -150, 0), geo)
-    local floorY = groundHit and groundHit.Position.Y or (pos.Y - 10)
-
-    local ceilHit = WS:Raycast(Vector3.new(basePos.X + horiz.X, pos.Y + 2, basePos.Z + horiz.Z), Vector3.new(0, 40, 0), geo)
-    local ceilingY = ceilHit and ceilHit.Position.Y or (pos.Y + 40)
-
-    local tv = t + lag   -- the position you see is `lag` seconds old, so the target has moved that much more vertically too
-    local predTargetY = pos.Y + vy * tv - 0.5 * g * tv * tv
-
-    if predTargetY < floorY + 3 then
-        predTargetY = floorY + 3
+    local standH = m.standH or prof.standH
+    local under = WS:Raycast(pos, Vector3.new(0, -14, 0), geo)
+    if under and math.abs(vy) < 1.5 and math.abs(under.Distance - prof.standH) < 0.6 * prof.scale then
+        standH = under.Distance
+        m.standH = standH
     end
-    if predTargetY > ceilingY - 1 then
-        predTargetY = ceilingY - 1
+    local airborne = math.abs(vy) > 5 or not under or (under.Distance - standH) > 0.7 * prof.scale
+
+    local gHit = WS:Raycast(Vector3.new(px, pos.Y + 2, pz), Vector3.new(0, -150, 0), geo)
+    local floorY = gHit and gHit.Position.Y or (pos.Y - 10)
+    local cHit = WS:Raycast(Vector3.new(px, pos.Y + 2, pz), Vector3.new(0, 40, 0), geo)
+    local ceilingY = cHit and cHit.Position.Y or (pos.Y + 40)
+    local floorH = floorY + standH
+    local ceilH  = math.max(ceilingY - (prof.top + 0.15), floorH)
+
+    local jump, startDelay = nil, nil
+    if Config.KnifeJumpPredict then
+        local period, v0, lastT = KJ.rhythm(m, now)
+        if period then
+            v0 = math.clamp(v0, 35, 90)
+            jump = { v = v0, rest = math.clamp(period - 2 * v0 / g, 0, 0.3) }
+            if not airborne then
+                local k = math.ceil((now - lastT) / period)
+                startDelay = math.max(0, lastT + k * period - now)
+            end
+        end
     end
 
-    local aimY = predTargetY + headOff
-    -- MAX DROP / MAX RISE: ограничиваем, насколько высоко/низко может уйти прицел от текущей головы цели.
+    local tv = t + lag
+    local predHRP = KJ.sim(pos.Y, vy, tv, floorH, ceilH, g, jump, startDelay)
+
+    local off = headOff
+    if jump then
+        off = math.clamp((Config.KnifeJumpAimOffset or 0.2) * prof.scale, -down, up)
+    end
+    local aimY = predHRP + off
+
     local refY = pos.Y + headOff
-    aimY = math.clamp(aimY, refY - (Config.KnifeMaxDrop or 6), refY + (Config.KnifeMaxRise or 7))
+    aimY = math.clamp(aimY,
+        refY - (Config.KnifeMaxDrop or 6) * prof.scale,
+        refY + (Config.KnifeMaxRise or 7) * prof.scale)
+    aimY = math.max(floorY + 0.5 * prof.scale, math.min(aimY, ceilingY - 0.5 * prof.scale))
 
-    if aimY > ceilingY - 0.5 then
-        aimY = math.min(predTargetY, ceilingY - 0.5)
-    end
-    if aimY < floorY + 2.5 then
-        aimY = floorY + 2.5
-    end
-    if not airborne and aimY > pos.Y + headOff then
-        aimY = pos.Y + headOff
-    end
+    local point = Vector3.new(px, aimY, pz)
 
-    local point = Vector3.new(basePos.X + horiz.X, aimY, basePos.Z + horiz.Z)
+    local resolved, blocked, skip = resolveKnifeWalls(origin, point, pos, headOff, Vector3.new(px, predHRP, pz), up, down)
 
-    -- 3. WALLS (only when KnifeWallCheck is on)
-    local resolved, blocked, skip = resolveKnifeWalls(origin, point, pos, headOff)
-    if skip then return nil, { blocked = true, skipped = true } end
+    if blocked then
+        local vPart, vPos = scanVisible(origin, target.Character, makeRayParams(true))
+        if vPart then
+            resolved, blocked = vPos, false
+        elseif skip then
+            return nil, { blocked = true, skipped = true }
+        end
+    end
 
     return resolved, {
         t = t,
@@ -1393,39 +1922,15 @@ local function doFlick(targetPoint)
 
                 local rpx = math.max(0, math.floor(Config.KnifeReturnRandomPxX))
                 local rpy = math.max(0, math.floor(Config.KnifeReturnRandomPxY))
-                local targetX = -accumX + math.random(-rpx, rpx)
-                local targetY = -accumY + math.random(-rpy, rpy)
+                local tx = -accumX + math.random(-rpx, rpx)
+                local ty = -accumY + math.random(-rpy, rpy)
 
-                local jitterPx = math.clamp(Config.KnifeReturnJitter or 0, 0, 1) * 0.8
-
-                local retDuration = math.clamp(400 / math.max(Config.KnifeReturnSpeed, 3) / 60, 0.03, 2)
-                local retEnd = os.clock() + retDuration
-                local lastT = os.clock()
-                local cx, cy = 0, 0
-
-                while os.clock() < retEnd and alive() do
-                    RS.RenderStepped:Wait()
-                    local now = os.clock()
-                    local dt2 = math.clamp(now - lastT, 0.0005, 0.05)
-                    lastT = now
-                    local remX, remY = targetX - cx, targetY - cy
-                    if math.sqrt(remX * remX + remY * remY) < 0.5 then break end
-                    local a = 1 - math.exp(-dt2 * Config.KnifeReturnSpeed * 0.35)
-                    local sx = remX * a
-                    local sy = remY * a
-                    if jitterPx > 0.01 then
-                        sx = sx + (math.random() * 2 - 1) * jitterPx
-                        sy = sy + (math.random() * 2 - 1) * jitterPx
-                    end
-                    mousemoverel(sx, sy)
-                    cx = cx + sx
-                    cy = cy + sy
-                end
-
-                local fx, fy = targetX - cx, targetY - cy
-                if math.abs(fx) > 0.01 or math.abs(fy) > 0.01 then
-                    mousemoverel(fx, fy)
-                end
+                local duration = math.clamp(400 / math.max(Config.KnifeReturnSpeed, 3) / 60, 0.03, 2)
+                glideBack(tx, ty, duration, math.clamp(Config.KnifeReturnJitter or 0, 0, 1) * 0.8)
+            else
+                -- no return: still hold the lock until the last aim delta lands
+                RS.RenderStepped:Wait()
+                RS.RenderStepped:Wait()
             end
         end)
 
@@ -2034,6 +2539,7 @@ end
 
 -- ========== KEYBINDS (one InputBegan connection) ==========
 local BIND_DEFS = {
+    autododge = { key = "AutoDodgeKey", label = "🗡️ AUTO-DODGE KEY: " },
     flick = { key = "Keybind", label = "⌨️ FLICK KEY: " },
     lock = { key = "LockKey", label = "🔒 GUN LOCK KEY: " },
     knifelock = { key = "KnifeLockKey", label = "🔪 KNIFE LOCK KEY: " },
@@ -2087,6 +2593,16 @@ local function setupKeybind()
             return ok and k ~= nil and input.KeyCode == k
         end
 
+        -- HUB OPEN first: a configured single key, or the Alt+O combo if none is set
+        local openByKey = (type(Config.HubOpenKey) == "string" and Config.HubOpenKey ~= "") and matches(Config.HubOpenKey)
+        local openByCombo = (not Config.HubOpenKey or Config.HubOpenKey == "")
+            and input.KeyCode == Enum.KeyCode.O
+            and (UIS:IsKeyDown(Enum.KeyCode.LeftAlt) or UIS:IsKeyDown(Enum.KeyCode.RightAlt))
+        if openByKey or openByCombo then
+            if hubMenuToggle then task.spawn(hubMenuToggle) end
+            return
+        end
+
         if matches(Config.LockKey) then
             task.spawn(lockToggle)
             return
@@ -2099,14 +2615,892 @@ local function setupKeybind()
             task.spawn(openKnifeTargetList)
             return
         end
+         if matches(Config.AutoDodgeKey) then
+            task.spawn(toggleAutoDodge)
+            return
+        end
         if matches(Config.Keybind) then
             task.spawn(flickToMurderer)
         end
     end)
 end
 
+--[==[ OLD AUTO-DODGE (disabled by rebuild, safe to delete)
+-- ========== AUTO-DODGE (trajectory prediction) ==========
+local autoDodgeOn = false
+local autoDodgeConn = nil
+local knifeAddedConn = nil
+local autoDodgeBlocking = false
+local dodgedKnives = setmetatable({}, { __mode = "k" })
+local lastDodgeAt = 0
+
+local KNIFE_PART_NAMES = { StuckKnife = true, ThrownKnife = true, KnifeProjectile = true }
+local KNIFE_MIN_SPEED = 30
+local SIM_STEP = 0.025
+local KnifeTrack = {}
+
+local AD = {}
+
+function AD.isKnife(inst)
+    if not inst:IsA("BasePart") then return false end
+    if KNIFE_PART_NAMES[inst.Name] then return true end
+    return inst.Name == "Knife" and not inst:FindFirstAncestorWhichIsA("Tool")
+end
+
+function AD.track(inst, announce)
+    if KnifeTrack[inst] or not AD.isKnife(inst) then return end
+    KnifeTrack[inst] = { hist = {}, origin = inst.Position }
+    if announce then print("[DODGE] tracking " .. inst:GetFullName()) end
+end
+
+function AD.sample(part, k, now)
+    local h = k.hist
+    h[#h + 1] = { p = part.Position, v = part.AssemblyLinearVelocity, t = now }
+    while #h > 0 and now - h[1].t > 0.5 do table.remove(h, 1) end
+end
+
+function AD.why(k, msg)
+    if k.why ~= msg then k.why = msg print("[DODGE] no dodge: " .. msg) end
+end
+
+function AD.knifeVel(part, k, now)
+    local h = k.hist
+    local n = #h
+    local raw = part.AssemblyLinearVelocity
+
+    if n >= 2 then
+        local tail = n
+        while tail > 1 and (h[tail - 1].p - h[n].p).Magnitude < 0.01 do tail = tail - 1 end
+        if now - h[tail].t > 0.15 then return nil, "stuck" end
+        if tail > 1 then
+            local d = h[tail].p - h[1].p
+            local dt = h[tail].t - h[1].t
+            if dt > 0 and d.Magnitude > 0.05 then
+                return d.Unit * (d.Magnitude / dt)
+            end
+        end
+    end
+
+    if raw.Magnitude > 1 then return raw end
+    local d = part.Position - k.origin
+    if d.Magnitude > 0.05 then return d.Unit * Config.KnifeSpeed end
+    return nil, "no direction yet"
+end
+
+function AD.myVel(hrp)
+    local v = hrp.AssemblyLinearVelocity
+    local m = MotionData[hrp]
+    if m and #m.hist >= 3 then
+        local vh = regressVelocity(m.hist, tick(), hrp.Position, 0, 0.08)
+        return Vector3.new(vh.X, v.Y, vh.Z)
+    end
+    return v
+end
+
+function AD.segDist(a, b)
+    local ab = b - a
+    local len2 = ab:Dot(ab)
+    if len2 < 1e-9 then return a.Magnitude end
+    local u = math.clamp(-a:Dot(ab) / len2, 0, 1)
+    return (a + ab * u).Magnitude
+end
+
+function AD.rel(S, t, action, dir)
+    local tau = t + S.lat
+    local k = S.kPos + S.kVel * tau
+    local me = S.mePos + Vector3.new(S.meVel.X, 0, S.meVel.Z) * tau
+    local y
+    if action == "jump" then
+        y = S.mePos.Y + S.jumpV * t - 0.5 * S.g * t * t
+    else
+        y = S.mePos.Y + S.meVel.Y * tau - 0.5 * S.g * tau * tau
+    end
+    y = math.max(y, S.floorH)
+    if action == "move" then
+        me = me + dir * S.impulse * math.min(t, S.dur)
+    end
+    return k - Vector3.new(me.X, y, me.Z)
+end
+
+function AD.missDist(S, action, dir)
+    local prev = AD.rel(S, 0, action, dir)
+    local best = prev.Magnitude
+    local t = SIM_STEP
+    while t <= S.maxT do
+        local cur = AD.rel(S, t, action, dir)
+        best = math.min(best, AD.segDist(prev, cur))
+        prev = cur
+        t = t + SIM_STEP
+    end
+    return best
+end
+
+function AD.canJump(hum, hrp, params)
+    if not Config.AutoDodgeUseJump then return false end
+    local st = hum:GetState()
+    if hum.FloorMaterial == Enum.Material.Air
+        or st == Enum.HumanoidStateType.Jumping
+        or st == Enum.HumanoidStateType.Freefall then return false end
+    return Workspace:Raycast(hrp.Position, Vector3.new(0, Config.AutoDodgeJumpClearance, 0), params) == nil
+end
+
+function AD.safe(hrp, dir, groundDist, params)
+    local len = Config.AutoDodgeStrafeDist
+    if Workspace:Raycast(hrp.Position, dir * len, params) then return false end
+    if groundDist < math.huge then
+        local probe = hrp.Position + dir * len
+        local drop = Vector3.new(0, -(math.min(groundDist, 200) + Config.AutoDodgePitDepth), 0)
+        if not Workspace:Raycast(probe, drop, params) then return false end
+    end
+    return true
+end
+
+function AD.throwerPos(origin)
+    local best, bestD = nil, 40
+    for _, p in ipairs(Players:GetPlayers()) do
+        local h = p ~= LocalPlayer and isAlive(p) and p.Character:FindFirstChild("HumanoidRootPart")
+        if h then
+            local d = (h.Position - origin).Magnitude
+            if d < bestD then bestD, best = d, h.Position end
+        end
+    end
+    if best then return best end
+    local mc = cachedMurderer and cachedMurderer.Character
+    local mh = mc and mc:FindFirstChild("HumanoidRootPart")
+    return mh and mh.Position
+end
+
+function AD.plan(part, k, hrp, hum, now)
+    local kPos = part.Position
+    local kVel, whyNot = AD.knifeVel(part, k, now)
+    if not kVel then AD.why(k, whyNot or "no velocity") return nil end
+    local speed = kVel.Magnitude
+    if speed < 5 then AD.why(k, "no speed") return nil end
+    local mePos = hrp.Position
+    local toMe = mePos - kPos
+    if toMe.Magnitude > Config.AutoDodgeDist then AD.why(k, "too far") return nil end
+    if kVel:Dot(toMe) <= 0 then AD.why(k, "flying away") return nil end
+
+    local params = makeRayParams(true)
+    local g = Workspace.Gravity
+    local standH = hum.RigType == Enum.HumanoidRigType.R15 and (hum.HipHeight + hrp.Size.Y / 2) or 3
+    local down = Workspace:Raycast(mePos, Vector3.new(0, -200, 0), params)
+    local groundDist = down and down.Distance or math.huge
+    local grounded = hum.FloorMaterial ~= Enum.Material.Air
+    local floorH = grounded and mePos.Y or (down and down.Position.Y + standH or mePos.Y - 1000)
+
+    local S = {
+        kPos = kPos, kVel = kVel,
+        mePos = mePos, meVel = AD.myVel(hrp),
+        lat = getPing() * 0.5,
+        g = g, floorH = floorH,
+        jumpV = hum.UseJumpPower and hum.JumpPower or math.sqrt(2 * g * hum.JumpHeight),
+        impulse = Config.AutoDodgeImpulse, dur = Config.AutoDodgeDuration,
+        maxT = math.min(Config.AutoDodgeMaxTime, Config.AutoDodgeDist / speed),
+    }
+    local hit = Config.AutoDodgeHitbox
+
+    if AD.missDist(S, "none") > hit then AD.why(k, "no hit predicted") return nil end
+
+    if AD.canJump(hum, hrp, params) and AD.missDist(S, "jump") > hit then
+        return "jump"
+    end
+
+    local flat = Vector3.new(kVel.X, 0, kVel.Z)
+    if flat.Magnitude < 0.05 then flat = Vector3.new(toMe.X, 0, toMe.Z) end
+    if flat.Magnitude < 0.05 then return nil end
+    flat = flat.Unit
+    local n = Vector3.new(-flat.Z, 0, flat.X)
+    local ref = Config.AutoDodgeAwayFromMurderer and AD.throwerPos(k.origin) or kPos
+    local s = n:Dot(mePos - ref) >= 0 and 1 or -1
+    for _, dir in ipairs({ n * s, -n * s, flat }) do
+        if AD.safe(hrp, dir, groundDist, params) and AD.missDist(S, "move", dir) > hit then
+            return "move", dir
+        end
+    end
+    return nil
+end
+
+function AD.perform(action, dir, hrp, hum)
+    local dur = Config.AutoDodgeDuration
+    print("[DODGE] " .. action)
+    autoDodgeBlocking = true
+    hum.WalkSpeed = 0
+    local bv
+    if action == "jump" then
+        hum.Jump = true
+    else
+        bv = Instance.new("BodyVelocity")
+        bv.Name = "HubDodgeImpulse"
+        bv.MaxForce = Vector3.new(1e5, 0, 1e5)
+        bv.Velocity = dir * Config.AutoDodgeImpulse
+        bv.Parent = hrp
+    end
+    task.delay(dur, function()
+        if bv then bv:Destroy() end
+        autoDodgeBlocking = false
+        if alive() and hum.Parent then
+            hum.WalkSpeed = Config.MiscSpeed and (Config.MiscSpeedValue or 17) or MISC_DEFAULT_SPEED
+        end
+    end)
+end
+
+function AD.step()
+    local now = tick()
+    for part, k in pairs(KnifeTrack) do
+        if part:IsDescendantOf(Workspace) then AD.sample(part, k, now) else KnifeTrack[part] = nil end
+    end
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hrp and hum) or hum.Health <= 0 then return end
+    samplePosition(hrp)
+    if os.clock() - lastDodgeAt < Config.AutoDodgeCooldown then return end
+    for part, k in pairs(KnifeTrack) do
+        if not dodgedKnives[part] then
+            local action, dir = AD.plan(part, k, hrp, hum, now)
+            if action then
+                dodgedKnives[part] = true
+                lastDodgeAt = os.clock()
+                AD.perform(action, dir, hrp, hum)
+                break
+            end
+        end
+    end
+end
+
+local function startAutoDodge()
+    if autoDodgeOn then return end
+    autoDodgeOn = true
+    for _, inst in ipairs(Workspace:GetDescendants()) do AD.track(inst) end
+    knifeAddedConn = Workspace.DescendantAdded:Connect(function(i) AD.track(i, true) end)
+    autoDodgeConn = RS.Heartbeat:Connect(function()
+        if alive() and autoDodgeOn then AD.step() end
+    end)
+    notify("Auto-dodge ON", 2)
+end
+
+local function stopAutoDodge()
+    autoDodgeOn = false
+    for _, cn in ipairs(AD.conns) do pcall(function() cn:Disconnect() end) end
+    AD.conns = {}
+    pcall(function() RS:UnbindFromRenderStep("HubDodgeInput") end)
+    AD.k, AD.key = {}, nil
+    autoDodgeBlocking = false
+    print("[DODGE] OFF")
+    notify("Auto-dodge OFF", 2)
+end
+
+
+toggleAutoDodge = function()
+    if autoDodgeOn then stopAutoDodge() else startAutoDodge() end
+    Config.AutoDodge = autoDodgeOn
+    saveConfig()
+end
+]==]
+
+-- ========== AUTO-DODGE v2 (replication-aware, body volume, latency-aware) ==========
+local autoDodgeOn = false
+local autoDodgeBlocking = false
+local AD = {
+    k = {},
+    conns = {},
+    dash = nil,
+    lastAct = 0,
+    seq = 0,
+    handled = setmetatable({}, { __mode = "k" }),
+    REACT = 0.025,   -- decision -> physics step -> wire
+    EFF = 0.85,      -- доля записанной скорости, что переживает контроллер humanoid
+    lastErr = nil,
+}
+
+function AD.log(fmt, ...)
+    if not Config.AutoDodgeDebug then return end
+    local ok, s = pcall(string.format, fmt, ...)
+    print("[DODGE] " .. (ok and s or tostring(fmt)))
+end
+
+function AD.chain(inst)
+    local parts, c = {}, inst
+    while c and c ~= game do
+        table.insert(parts, 1, c.Name .. "[" .. c.ClassName .. "]")
+        c = c.Parent
+    end
+    return table.concat(parts, " > ")
+end
+
+function AD.kids(root)
+    local out = {}
+    for _, c in ipairs(root:GetChildren()) do
+        local s = c.Name .. "[" .. c.ClassName .. "]"
+        if c:IsA("ValueBase") then
+            s = s .. "=" .. tostring(c.Value)
+        elseif c:IsA("Attachment") then
+            s = s .. "@" .. tostring(c.WorldPosition)
+        elseif c:IsA("BasePart") then
+            s = s .. (c.Anchored and " anchored" or " free") .. (c.CanCollide and " collide" or " nocollide")
+        end
+        out[#out + 1] = s
+    end
+    if #out == 0 then return "(none yet)" end
+    return table.concat(out, ", ")
+end
+
+function AD.nameIsKnife(n)
+    return string.find(string.lower(n), "knife", 1, true) ~= nil
+end
+
+function AD.excluded(inst)
+    if inst:FindFirstAncestorWhichIsA("Tool") then return true end
+    local a = inst.Parent
+    while a and a ~= Workspace do
+        if a:IsA("Model") and Players:GetPlayerFromCharacter(a) then return true end
+        a = a.Parent
+    end
+    return false
+end
+
+function AD.rootOf(inst)
+    local r = inst
+    while true do
+        local p = r.Parent
+        if p and p ~= Workspace and (p:IsA("Model") or p:IsA("BasePart")) and AD.nameIsKnife(p.Name) then
+            r = p
+        else
+            break
+        end
+    end
+    return r
+end
+
+function AD.partOf(root)
+    if root:IsA("BasePart") then return root end
+    local bp = root:FindFirstChild("BladePosition", true)
+    if bp and bp:IsA("BasePart") then return bp end
+    if root:IsA("Model") then
+        if root.PrimaryPart then return root.PrimaryPart end
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("BasePart") then return d end
+        end
+    end
+    return nil
+end
+
+function AD.consider(inst, announce)
+    if not (inst:IsA("BasePart") or inst:IsA("Model")) then return end
+    if not AD.nameIsKnife(inst.Name) then return end
+    local skip = AD.excluded(inst)
+    if announce then
+        AD.log("knife-named %s | %s | excluded=%s", inst.ClassName, AD.chain(inst), tostring(skip))
+    end
+    if skip then return end
+    local root = AD.rootOf(inst)
+    if AD.k[root] then return end
+    AD.seq = AD.seq + 1
+    AD.k[root] = { id = AD.seq, root = root, ups = {}, born = os.clock() }
+    if announce then
+        AD.log("TRACK #%d %s | %s | matched=true | kids: %s", AD.seq, root.ClassName, AD.chain(root), AD.kids(root))
+    end
+end
+
+-- одна запись на КАЖДУЮ новую реплицированную позицию (они приходят ступенями, не каждый кадр)
+function AD.sample(e, now)
+    local part = e.part
+    if not part or not part.Parent then
+        part = AD.partOf(e.root)
+        e.part = part
+    end
+    if not part then return end
+    local p = part.Position
+    local u = e.ups
+    local last = u[#u]
+    if last then
+        local moved = (p - last.p).Magnitude
+        if moved < 0.02 then return end
+        local lim = math.max(25, Config.KnifeSpeed * (now - last.t) * 2 + 12)
+        if moved > lim then
+            AD.log("#%d position jump %.1f studs, history reset", e.id, moved)
+            u = {}
+            e.ups = u
+            e.vel = nil
+        end
+    end
+    u[#u + 1] = { p = p, t = now }
+    if not e.first then
+        e.first = p
+        AD.log("FIRST #%d part=%s(%s) pos=(%.1f, %.1f, %.1f) kids: %s",
+            e.id, part.Name, part.ClassName, p.X, p.Y, p.Z, AD.kids(e.root))
+    end
+    while #u > 8 do table.remove(u, 1) end
+    while #u > 2 and now - u[1].t > 0.4 do table.remove(u, 1) end
+end
+
+-- скорость только из истории позиций; зажата вокруг KnifeSpeed; переживает короткие паузы
+function AD.estimate(e, now)
+    local u = e.ups
+    local n = #u
+    local ks = math.max(Config.KnifeSpeed, 10)
+    if n >= 2 then
+        local a, b = u[1], u[n]
+        local d = b.p - a.p
+        local dt = b.t - a.t
+        local span = d.Magnitude
+        if span >= 0.4 and dt > 0.004 then
+            local raw = span / dt
+            if raw < ks * 0.4 then
+                e.vel = nil
+                return nil, string.format("too slow (%.0f studs/s), not a projectile", raw)
+            end
+            local dir = d.Unit
+            local spd, how = raw, "span"
+            if span >= 4 and n >= 3 and dt > 0.03 then
+                local st, ss, stt, sts = 0, 0, 0, 0
+                for i = 1, n do
+                    local ti = u[i].t - a.t
+                    local si = dir:Dot(u[i].p - a.p)
+                    st = st + ti
+                    ss = ss + si
+                    stt = stt + ti * ti
+                    sts = sts + ti * si
+                end
+                local den = n * stt - st * st
+                if den > 1e-9 then
+                    local slope = (n * sts - st * ss) / den
+                    if slope == slope and slope > 1 then spd, how = slope, "fit" end
+                end
+            elseif span < 4 then
+                spd, how = ks, "assumed"
+            end
+            spd = math.clamp(spd, ks * 0.6, ks * 1.5)
+            e.vel, e.how = dir * spd, how
+        end
+    end
+    if not e.vel then return nil, "waiting for history" end
+    if now - u[n].t > 0.30 then return nil, "stalled > 0.30s (stopped or stuck)" end
+    return e.vel
+end
+
+function AD.context(char, hrp, hum, m)
+    local prof = KJ.profile(char, hrp, hum, m)
+    local g = Workspace.Gravity
+    if g <= 0 then g = 196.2 end
+    local pos = hrp.Position
+    local av = hrp.AssemblyLinearVelocity
+    local params = makeRayParams(false)
+    local floorRay = Workspace:Raycast(pos, Vector3.new(0, -80, 0), params)
+    local grounded = hum.FloorMaterial ~= Enum.Material.Air
+    local sc = prof.scale
+    local floorHRP
+    if grounded then
+        floorHRP = pos.Y
+    elseif floorRay then
+        floorHRP = floorRay.Position.Y + prof.standH
+    else
+        floorHRP = -1e4
+    end
+    local st = hum:GetState()
+    local canJump = Config.AutoDodgeUseJump and grounded
+        and st ~= Enum.HumanoidStateType.Jumping
+        and st ~= Enum.HumanoidStateType.Freefall
+        and not hum.Sit
+        and Workspace:Raycast(pos, Vector3.new(0, Config.AutoDodgeJumpClearance, 0), params) == nil
+
+    local ws = math.max(hum.WalkSpeed, 1)
+    local c = {
+        me = pos,
+        vh = Vector3.new(av.X, 0, av.Z),
+        vy0 = math.clamp(av.Y, -150, 150),
+        g = g,
+        params = params,
+        floorRay = floorRay,
+        floorHRP = floorHRP,
+        grounded = grounded,
+        canJump = canJump and true or false,
+        lat = getPing() + (Config.AutoDodgeLatencyExtra or 0.04),
+        react = Config.AutoDodgeReact or 0.09,
+        hold = Config.AutoDodgeHold or 0.26,
+        blockT = Config.AutoDodgeBlockTime or 0.40,
+        accel = math.max(Config.AutoDodgeAccel or 60, 5),
+        ws = ws,
+        jumpV = hum.UseJumpPower and hum.JumpPower or math.sqrt(2 * g * hum.JumpHeight),
+        above = prof.top,
+        below = prof.standH,
+        standH = prof.standH,
+        rTorso = 2.0 * sc,
+        rLimb = 1.2 * sc,
+        torso = 1.0 * sc,
+        kr = Config.AutoDodgeKnifeR,
+    }
+    -- сколько стадов реально проходим за время удержания клавиши
+    local tr = ws / c.accel
+    local tm = c.hold
+    local r = math.min(tr, tm)
+    c.moveDist = 0.5 * c.accel * r * r + ws * (tm - r)
+    return c
+end
+
+function AD.safe(c, dir)
+    local reach = math.max(Config.AutoDodgeStrafeDist, c.moveDist + 1.5)
+    local hp = c.me
+    if Workspace:Raycast(hp, dir * reach, c.params) then return false end
+    local knee = Vector3.new(hp.X, hp.Y - c.standH * 0.6, hp.Z)
+    if Workspace:Raycast(knee, dir * reach, c.params) then return false end
+    local gd = c.floorRay and c.floorRay.Distance or math.huge
+    if gd < math.huge then
+        local probe = hp + dir * (c.moveDist + 0.5)
+        local drop = Vector3.new(0, -(math.min(gd, 200) + Config.AutoDodgePitDepth), 0)
+        if not Workspace:Raycast(probe, drop, c.params) then return false end
+    end
+    return true
+end
+
+-- Варианты = то, что можно сделать клавиатурой. Никаких импульсов.
+-- back = от ножа (S), side = влево/вправо (A/D), block = не пускать себя В нож,
+-- jump = пробел. Приоритет по штрафу: back дешевле всех.
+function AD.buildOptions(c, vel, toMe)
+    local opts = { { name = "none", pen = 0 } }
+    local flat = Vector3.new(vel.X, 0, vel.Z)
+    if flat.Magnitude < 0.5 then flat = Vector3.new(toMe.X, 0, toMe.Z) end
+
+    local mode = Config.AutoDodgeMode or "BACK"
+    local wantBack = (mode == "BACK" or mode == "AUTO")
+    local wantSide = (mode == "SIDE" or mode == "AUTO")
+
+    if flat.Magnitude >= 0.05 then
+        flat = flat.Unit
+        local back = -flat
+        local n = Vector3.new(-flat.Z, 0, flat.X)
+
+        if wantBack and AD.safe(c, back) then
+            opts[#opts + 1] = { name = "back", dir = back, pen = 0 }
+        end
+        if wantSide then
+            for _, s in ipairs({ { "L", n }, { "R", -n } }) do
+                if AD.safe(c, s[2]) then
+                    opts[#opts + 1] = { name = "side" .. s[1], dir = s[2], pen = 0.08 }
+                end
+            end
+        end
+        -- запрет идти в сторону ножа: доступен всегда, тела не двигает
+        if mode == "BLOCK" or mode == "AUTO" or mode == "BACK" then
+            opts[#opts + 1] = { name = "block", block = flat, pen = 0.30 }
+        end
+    end
+
+    if c.canJump then
+        opts[#opts + 1] = { name = "jump", jump = true, pen = 0.25 }
+    end
+    return opts
+end
+
+-- Смещение от удержания клавиши: разгон до WalkSpeed, не мгновенный рывок.
+local function keyEffort(c, t)
+    local te = math.max(0, t - c.react)
+    local tm = math.min(te, c.hold)
+    local tr = math.max(c.ws / c.accel, 0.02)
+    local bl = math.clamp(tm / tr, 0, 1)
+    return tm * bl * 0.5 + math.max(0, te - tm) * bl
+end
+
+function AD.me(c, t, opt)
+    local me, vh = c.me, c.vh
+    local vx, vz = vh.X, vh.Z
+    local y = me.Y
+
+    if t > 0 then
+        if opt.dir then
+            local eff = keyEffort(c, t)
+            vx = vh.X + (opt.dir.X * c.ws - vh.X) * (eff / math.max(t, 1e-3))
+            vz = vh.Z + (opt.dir.Z * c.ws - vh.Z) * (eff / math.max(t, 1e-3))
+        elseif opt.block then
+            -- после реакции компонента ввода в опасность снята
+            if t > c.react then
+                local dot = vh.X * opt.block.X + vh.Z * opt.block.Z
+                if dot > 0 then
+                    vx = vh.X - opt.block.X * dot
+                    vz = vh.Z - opt.block.Z * dot
+                end
+            end
+        end
+
+        local tj = t - c.react
+        -- threatJump = сценарий «я сам нажму прыжок», не наше действие.
+        local iJump = opt.jump or c.threatJump
+        if iJump and tj > 0 then
+            y = me.Y + c.jumpV * tj - 0.5 * c.g * tj * tj
+        elseif iJump then
+            y = me.Y
+        else
+            y = me.Y + c.vy0 * t - 0.5 * c.g * t * t
+        end
+        if y < c.floorHRP then y = c.floorHRP end
+    end
+
+    return me.X + vx * t, y, me.Z + vz * t
+end
+
+function AD.clearance(c, opt, margin)
+    local K0, V = c.K0, c.V
+    local yb, yt = -c.below, c.above
+    local best, tUnsafe, tHit = math.huge, nil, nil
+    local t = -c.lat
+    while t <= c.T do
+        local mx, my, mz = AD.me(c, t, opt)
+        local s = t + c.lat
+        local rx = K0.X + V.X * s - mx
+        local ry = K0.Y + V.Y * s - my
+        local rz = K0.Z + V.Z * s - mz
+        local dh = math.sqrt(rx * rx + rz * rz)
+        local vg = 0
+        if ry < yb then vg = yb - ry elseif ry > yt then vg = ry - yt end
+        local rad = (ry > -c.torso and ry < c.torso) and c.rTorso or c.rLimb
+        local cl = math.max(dh - rad - c.kr, vg - c.kr)
+        if cl < best then best = cl end
+        if cl < margin and not tUnsafe then tUnsafe = t end
+        if cl < 0 and not tHit then tHit = t end
+        t = t + 0.006
+    end
+    return best, tUnsafe, tHit
+end
+
+function AD.decide(e, c)
+    local margin = Config.AutoDodgeMargin
+    c.K0, c.V = e.K0, e.V
+    c.T = math.clamp(e.dist / math.max(e.closing, 20) - c.lat + 0.3, 0.3, 1.2)
+    local toMe = c.me - e.K0
+    local opts = AD.buildOptions(c, e.V, toMe)
+
+    -- ПРОХОД 1: я не прыгаю.
+    c.threatJump = false
+    for _, o in ipairs(opts) do
+        o.clear, o.tUnsafe, o.tHit = AD.clearance(c, o, margin)
+    end
+
+    -- ПРОХОД 2: я прыгаю сам (задержанный прыжок, через препятствие).
+    -- Берём ХУДШИЙ зазор из двух: вариант годен только если переживает оба.
+    if Config.AutoDodgeJumpRisk and c.grounded then
+        c.threatJump = true
+        for _, o in ipairs(opts) do
+            local cj = AD.clearance(c, o, margin)
+            o.clearJ = cj
+            if cj < o.clear then o.clear = cj end
+        end
+        c.threatJump = false
+    else
+        for _, o in ipairs(opts) do o.clearJ = math.huge end
+    end
+
+    local base = opts[1]
+
+    local ps = {}
+    for _, o in ipairs(opts) do ps[#ps + 1] = string.format("%s=%.2f", o.name, o.clear) end
+    local function f3(x) return x and string.format("%.3f", x) or "-" end
+    local head = string.format(
+        "#%d spd=%.0f(%s) dist=%.1f closing=%.0f tti=%.3f lat=%.3f ws=%.0f | clear[%s] | tUnsafe=%s tHit=%s",
+        e.id, e.V.Magnitude, tostring(e.how), e.dist, e.closing,
+        e.dist / math.max(e.closing, 1), c.lat, c.ws, table.concat(ps, " "),
+        f3(base.tUnsafe), f3(base.tHit))
+
+    local function out(opt, why)
+        AD.log("%s -> %s", head, why)
+        return opt, why
+    end
+
+    if base.clear >= margin then return out(nil, "no hit predicted") end
+    if base.tUnsafe and base.tUnsafe > Config.AutoDodgeLead then
+        return out(nil, "waiting for act window")
+    end
+
+    local best, bestScore = nil, -math.huge
+    for i = 2, #opts do
+        local o = opts[i]
+        local score = math.min(o.clear, margin + 1) - o.pen
+        if score > bestScore then best, bestScore = o, score end
+    end
+    if not best then return out(nil, "no legal option") end
+    if best.clear < margin and best.clear <= base.clear + 0.3 then
+        return out(nil, string.format("no option improves (best %s %.2f vs none %.2f)",
+            best.name, best.clear, base.clear))
+    end
+    return out(best, string.format("ACT %s (clear %.2f vs none %.2f)", best.name, best.clear, base.clear))
+end
+
+-- ===== АКТУАТОР: только Humanoid:Move, как клавиатура =====
+-- Вектор применяется ПОСЛЕ контроллера управления в том же кадре,
+-- иначе PlayerModule перезапишет его своим. Приоритет Input+1.
+AD.key = nil   -- { dir | block, born, untilT }
+
+function AD.applyKey()
+    local k = AD.key
+    if not k then return end
+    local now = os.clock()
+    if now >= k.untilT then
+        AD.key = nil
+        autoDodgeBlocking = false
+        return
+    end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then
+        AD.key = nil
+        autoDodgeBlocking = false
+        return
+    end
+
+    if k.block then
+        -- не двигаем насильно: срезаем только компоненту своего ввода в опасность
+        local want = hum.MoveDirection
+        if want.Magnitude < 0.01 then return end
+        local d = want.Unit
+        local dot = d:Dot(k.block)
+        if dot <= 0 then return end
+        local left = d - k.block * dot
+        hum:Move(left.Magnitude > 0.01 and left.Unit or Vector3.zero, false)
+        return
+    end
+
+    local ramp = math.max(Config.AutoDodgeRamp or 0.05, 0.01)
+    local a = math.clamp((now - k.born) / ramp, 0, 1)
+    hum:Move(k.dir * a, false)
+end
+
+function AD.act(opt, hrp, hum, e, now)
+    if Config.AutoDodgeDryRun then
+        AD.log("#%d DRY-RUN would %s (nothing pressed)", e.id, opt.name)
+        return
+    end
+    AD.handled[e.root] = true
+    AD.lastAct = now
+
+    if opt.jump then
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+        hum.Jump = true
+    end
+
+    if opt.dir then
+        AD.key = { dir = opt.dir, born = now, untilT = now + (Config.AutoDodgeHold or 0.26) }
+        autoDodgeBlocking = true
+    elseif opt.block then
+        AD.key = { block = opt.block, born = now, untilT = now + (Config.AutoDodgeBlockTime or 0.40) }
+        autoDodgeBlocking = true
+    end
+
+    AD.log("#%d PRESSED %s", e.id, opt.name)
+end
+
+function AD.step()
+    local now = os.clock()
+    for root, e in pairs(AD.k) do
+        if root:IsDescendantOf(Workspace) then AD.sample(e, now) else AD.k[root] = nil end
+    end
+
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hrp and hum) or hum.Health <= 0 then
+        AD.key = nil
+        autoDodgeBlocking = false
+        return
+    end
+    local m = samplePosition(hrp)
+    if AD.key then return end
+
+    local pick, pickTti
+    local myPos = hrp.Position
+    for root, e in pairs(AD.k) do
+        local vel, why = AD.estimate(e, now)
+        if vel then
+            local lu = e.ups[#e.ups]
+            local K0 = lu.p + vel * math.min(now - lu.t, 0.3)
+            local toMe = myPos - K0
+            local dist = toMe.Magnitude
+            local closing = vel:Dot(toMe) / math.max(dist, 1e-3)
+            if AD.handled[root] then
+                why = "already dodged"
+            elseif dist > Config.AutoDodgeRange then
+                why = string.format("out of range (%.0f studs)", dist)
+            elseif closing <= 0 and dist > 3.5 then
+                why = string.format("flying away (dist %.1f)", dist)
+            else
+                local tti = dist / math.max(closing, 1)
+                if not pickTti or tti < pickTti then
+                    pick, pickTti = e, tti
+                    e.K0, e.V, e.dist, e.closing = K0, vel, dist, closing
+                end
+            end
+        end
+        if why ~= e.why then
+            e.why = why
+            if why and why ~= "waiting for history" then AD.log("#%d skip: %s", e.id, why) end
+        end
+    end
+    if not pick then return end
+
+    if now - AD.lastAct < math.max(Config.AutoDodgeCooldown, Config.AutoDodgeHold or 0.26) then
+        if pick.why ~= "cooldown" then
+            pick.why = "cooldown"
+            AD.log("#%d skip: cooldown", pick.id)
+        end
+        return
+    end
+
+    local c = AD.context(char, hrp, hum, m)
+    local opt = AD.decide(pick, c)
+    if opt then AD.act(opt, hrp, hum, pick, now) end
+end
+
+
+local function startAutoDodge()
+    if autoDodgeOn then return end
+    autoDodgeOn = true
+    AD.k, AD.key, AD.lastAct = {}, nil, 0
+    for _, inst in ipairs(Workspace:GetDescendants()) do AD.consider(inst, false) end
+
+    AD.conns[#AD.conns + 1] = Workspace.DescendantAdded:Connect(function(inst)
+        if alive() and autoDodgeOn then AD.consider(inst, true) end
+    end)
+    AD.conns[#AD.conns + 1] = RS.Stepped:Connect(function()
+        if not (alive() and autoDodgeOn) then return end
+        local ok, err = pcall(AD.step)
+        if not ok and err ~= AD.lastErr then
+            AD.lastErr = err
+            warn("[DODGE] step error: " .. tostring(err))
+        end
+    end)
+
+    -- после контроллера управления: наш вектор = тот, что видит humanoid
+    pcall(function() RS:UnbindFromRenderStep("HubDodgeInput") end)
+    RS:BindToRenderStep("HubDodgeInput", Enum.RenderPriority.Input.Value + 1, function()
+        if not (alive() and autoDodgeOn) then return end
+        pcall(AD.applyKey)
+    end)
+
+    print("[DODGE] ON (mode=" .. tostring(Config.AutoDodgeMode) .. ", keys only)")
+    notify("Auto-dodge ON", 2)
+end
+
+
+local function stopAutoDodge()
+    autoDodgeOn = false
+    for _, cn in ipairs(AD.conns) do pcall(function() cn:Disconnect() end) end
+    AD.conns = {}
+    pcall(function() RS:UnbindFromRenderStep("HubDodgeInput") end)
+    AD.k, AD.key = {}, nil
+    autoDodgeBlocking = false
+    print("[DODGE] OFF")
+    notify("Auto-dodge OFF", 2)
+end
+
+
+
+toggleAutoDodge = function()
+    if autoDodgeOn then stopAutoDodge() else startAutoDodge() end
+    Config.AutoDodge = autoDodgeOn
+    saveConfig()
+end
+
 -- ========== MISC (speed / jump / fov) ==========
-local MISC_DEFAULT_SPEED, MISC_DEFAULT_JUMP, MISC_DEFAULT_FOV = 16, 50, 70
+local MISC_DEFAULT_JUMP, MISC_DEFAULT_FOV = 50, 70
 local miscPrev = { speed = false, jump = false, fov = false }
 
 local function miscOnCharacter(char)
@@ -2141,10 +3535,12 @@ local function startMisc()
             local hum = char and char:FindFirstChild("Humanoid")
 
             if hum then
-                if Config.MiscSpeed then
-                    hum.WalkSpeed = Config.MiscSpeedValue or 17
-                elseif miscPrev.speed then
-                    hum.WalkSpeed = MISC_DEFAULT_SPEED
+                if not autoDodgeBlocking then
+                    if Config.MiscSpeed then
+                        hum.WalkSpeed = Config.MiscSpeedValue or 17
+                    elseif miscPrev.speed then
+                        hum.WalkSpeed = MISC_DEFAULT_SPEED
+                    end
                 end
 
                 if Config.MiscJump then
@@ -2187,6 +3583,14 @@ local function fullUnload()
         end
     end
 
+    pcall(function() stopAutoDodge() end)
+    pcall(function()
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local bv = hrp and hrp:FindFirstChild("HubDodgeImpulse")
+        if bv then bv:Destroy() end
+    end)
+
     -- put speed / jump / fov back if we were holding them
     pcall(function()
         local char = LocalPlayer.Character
@@ -2200,6 +3604,7 @@ local function fullUnload()
     end)
 
     pcall(function() RS:UnbindFromRenderStep("HubMouseHold") end)
+    pcall(function() RS:UnbindFromRenderStep("HubDodgeInput") end)
     mouseRelease(true)
 
     pcall(function() if MainGui then MainGui:Destroy() end end)
@@ -2483,6 +3888,9 @@ local function createMainGUI()
             Config[key] = not Config[key]
             render(true)
             saveConfig()
+            if key == "AutoDodge" then
+                if Config.AutoDodge then startAutoDodge() else stopAutoDodge() end
+            end
         end)
     end
 
@@ -2756,11 +4164,17 @@ local function createMainGUI()
     addSlider("JUMP THRESHOLD", "JumpVelocityThreshold", 10, 50, 0)
     addSlider("JUMP MULT", "JumpPredictMultiplier", 0.3, 1.0, 2)
 
-    addSection("Environment")
+    addSection("Environment (Gun)")
+    addToggle("GUN WALL CHECK (NO BLIND FIRE)", "WallCheck")
+    addToggle("GUN LAST VISIBLE", "LastVisible")
+    addSlider("GUN LAST VISIBLE EXPIRE (s)", "LastVisibleExpire", 0.5, 10, 1)
+    addToggle("GUN PEEK PREDICT", "PeekPredict")
+    addSlider("GUN PEEK WINDOW (s)", "PeekWindow", 0.1, 0.6, 2,
+        "How far ahead to look for the moment a hidden target clears cover. Misses on fast peekers: raise it.")
+    addSlider("GUN WAIT FOR REAPPEAR (s)", "GunWaitReappear", 0, 5, 1,
+        "With wall check on and no shot available, wait this long for one. 0 = just do nothing.")
     addToggle("ENV CHECK", "EnvCheck")
-    addToggle("LAST VISIBLE", "LastVisible")
     addToggle("RAISE ON FALL", "RaiseOnFall")
-    addSlider("WALL OFFSET", "WallOffset", 0.1, 3.0, 2)
     addSlider("FALL RAISE", "FallRaise", 0.5, 6.0, 2)
     addSlider("RAY RANGE", "RayCheckRange", 2.0, 15.0, 1)
 
@@ -2810,7 +4224,14 @@ local function createMainGUI()
     addSlider("MAX DROP (studs)", "KnifeMaxDrop", 0, 15, 0, "Насколько низко может опуститься прицел (для падающих). Слишком низко = нож пролетит выше падающего.")
     addSlider("MAX RISE (studs)", "KnifeMaxRise", 0, 10, 0,
         "Caps how far above their head the aim point may go (jumpers). Jump apex is ~6.4, use ~7.")
-
+    addToggle("SPAM-JUMP PREDICT", "KnifeJumpPredict")
+    addSlider("SPAM-JUMP AIM OFFSET", "KnifeJumpAimOffset", -1.5, 1.5, 2,
+        "Where to aim on a spam jumper, relative to body centre. 0 = centre. Misses low -> raise, high -> lower.")
+    addSlider("NECK LIMIT (above centre)", "KnifeNeckUp", 0.5, 2.5, 2,
+        "The aim point never goes higher than this above the body centre.")
+    addSlider("KNEE LIMIT (below centre)", "KnifeKneeDown", 0.5, 2.5, 2,
+        "The aim point never goes lower than this below the body centre.")
+        
     addSection("Knife Camera Flick (cosmetic only)")
     addNote("These only change how the camera flick looks. The knife goes to the predicted point regardless, so none of them can cause a miss.", 56)
     addSlider("KNIFE AIM SPEED", "KnifeAimSpeed", 0.05, 1, 2,
@@ -2839,6 +4260,15 @@ local function createMainGUI()
     addBtn("🎯 OPEN KNIFE TARGET LIST", function() openKnifeTargetList() end)
     addBindBtn("knifelist")
 
+    addSection("Knife: Hidden Target")
+    addToggle("KNIFE LAST VISIBLE", "KnifeLastVisible")
+    addSlider("KNIFE LAST VISIBLE EXPIRE (s)", "KnifeLastVisibleExpire", 0.5, 10, 1)
+    addSlider("LAST-SEEN SAFETY MARGIN (studs)", "KnifeLastSeenMargin", 0, 3, 2,
+        "Pushes the last-seen aim point off the wall they hid behind so the knife doesn't clip the corner. 0 = exact point.")
+    addToggle("KNIFE PEEK PREDICT", "KnifePeekPredict")
+    addSlider("KNIFE PEEK WINDOW (s)", "KnifePeekWindow", 0.1, 0.6, 2,
+        "How far ahead to look for a hidden target coming out of cover.")
+
     addSection("Knife Lock")
     addBindBtn("knifelock")
     addSlider("KNIFE LOCK RADIUS", "KnifeLockRadius", 30, 600, 0, "Расстояние курсора (в пикселях), в пределах которого лок может захватить цель.")
@@ -2846,6 +4276,53 @@ local function createMainGUI()
     addBtn("🔪 KNIFE LOCK / UNLOCK NOW", function() knifeLockToggle() end)
     addSection("Lists")
     addBtn("🚫 BLACKLIST", function() openBlacklist() end)
+
+    --[==[ OLD AUTO-DODGE MENU (disabled by rebuild)
+    addSection("Auto-Dodge (Knife)")
+    addToggle("AUTO DODGE", "AutoDodge")
+    addBindBtn("autododge")
+    addSlider("DODGE DISTANCE (studs)", "AutoDodgeDist", 5, 60, 0)
+    addSlider("DODGE IMPULSE", "AutoDodgeImpulse", 5, 60, 0)
+    addSlider("DODGE DURATION (s)", "AutoDodgeDuration", 0.05, 0.3, 2)
+    addSlider("DODGE COOLDOWN (s)", "AutoDodgeCooldown", 0.1, 2, 2)
+    addSlider("DODGE HITBOX (studs)", "AutoDodgeHitbox", 0.5, 5, 2, "Closer than this = predicted hit. Still getting hit? Raise it (a body is taller than 2 studs).")
+    addSlider("DODGE LOOK-AHEAD (s)", "AutoDodgeMaxTime", 0.1, 1, 2)
+    addToggle("DODGE: TRY JUMP FIRST", "AutoDodgeUseJump")
+    addSlider("JUMP CLEARANCE (studs)", "AutoDodgeJumpClearance", 3, 10, 1)
+    addSlider("STRAFE TEST DIST (studs)", "AutoDodgeStrafeDist", 2, 12, 1)
+    addSlider("PIT DEPTH (studs)", "AutoDodgePitDepth", 3, 20, 0)
+    addToggle("DODGE: AWAY FROM MURDERER", "AutoDodgeAwayFromMurderer")
+
+    ]==]
+    addSection("Auto-Dodge (Knife)")
+    addToggle("AUTO DODGE", "AutoDodge")
+    addBindBtn("autododge")
+    addToggle("DRY RUN (LOG ONLY, NO MOVEMENT)", "AutoDodgeDryRun")
+    addToggle("DEBUG LOG (F9)", "AutoDodgeDebug")
+    addSlider("DODGE RANGE (studs)", "AutoDodgeRange", 20, 150, 0, "Насколько далеко нож вообще рассматривается.")
+    addSlider("DASH SPEED (studs/s)", "AutoDodgeDashSpeed", 15, 80, 0)
+    addSlider("DASH TIME (s)", "AutoDodgeDashTime", 0.06, 0.3, 2)
+    addSlider("EXTRA LATENCY (s)", "AutoDodgeLatencyExtra", 0, 0.2, 3, "Добавка сверх пинга. Уворачивается поздно: поднять. Рано/зря: опустить.")
+    addSlider("SAFETY MARGIN (studs)", "AutoDodgeMargin", 0, 2, 2, "Насколько нож должен разойтись с телом, чтобы считаться промахом.")
+    addSlider("ACT WINDOW (s before hit)", "AutoDodgeLead", 0.1, 0.8, 2, "Дёргаться только когда попадание ближе этого. Меньше = позже и точнее.")
+    addSlider("KNIFE RADIUS (studs)", "AutoDodgeKnifeR", 0.2, 1.5, 2)
+    addSlider("DODGE COOLDOWN (s)", "AutoDodgeCooldown", 0.1, 2, 2)
+    addToggle("DODGE: TRY JUMP", "AutoDodgeUseJump")
+    addToggle("DODGE: RISK OF MY OWN JUMP", "AutoDodgeJumpRisk")
+    addSlider("JUMP CLEARANCE (studs)", "AutoDodgeJumpClearance", 3, 10, 1)
+    addSlider("STRAFE TEST DIST (studs)", "AutoDodgeStrafeDist", 2, 12, 1)
+    addSlider("PIT DEPTH (studs)", "AutoDodgePitDepth", 3, 20, 0)
+        addDropdown("DODGE MODE", "AutoDodgeMode", { "BACK", "SIDE", "BLOCK", "AUTO" })
+    addSlider("REACTION DELAY (s)", "AutoDodgeReact", 0.02, 0.25, 2,
+        "Задержка перед нажатием, как у человека. Меньше = резче и заметнее.")
+    addSlider("KEY HOLD (s)", "AutoDodgeHold", 0.10, 0.60, 2,
+        "Сколько держим клавишу отхода. Дольше = больше отход, но дольше нет контроля.")
+    addSlider("INPUT BLOCK TIME (s)", "AutoDodgeBlockTime", 0.10, 1.00, 2,
+        "Сколько запрещаем себе идти в сторону ножа. Тело не двигается насильно.")
+    addSlider("INPUT RAMP (s)", "AutoDodgeRamp", 0.01, 0.15, 2,
+        "Плавность нарастания ввода. 0.01 = почти мгновенно, 0.10 = мягко.")
+    addSlider("MODEL ACCEL (studs/s2)", "AutoDodgeAccel", 20, 150, 0,
+        "Оценка разгона для предсказания. Не влияет на реальное движение.")
 
     addSection("Actions")
     addBtn("🔫 CHECK MUZZLE", function()
@@ -2893,8 +4370,15 @@ local function createMainGUI()
     -- ═════════ OPEN BUTTON ═════════
     local openBtn = Instance.new("TextButton")
     openBtn.Name = "OpenButton"
-    openBtn.Size = UDim2.fromOffset(48, 48)
-    openBtn.Position = UDim2.new(0.85, 0, 0.85, 0)
+    local iconSize = Config.HubIconSize or 28
+    local cornerMap = {
+        TL = UDim2.new(0, 12, 0, 12),
+        TR = UDim2.new(1, -12 - iconSize, 0, 12),
+        BL = UDim2.new(0, 12, 1, -12 - iconSize),
+        BR = UDim2.new(1, -12 - iconSize, 1, -12 - iconSize),
+    }
+    openBtn.Size = UDim2.fromOffset(iconSize, iconSize)
+    openBtn.Position = cornerMap[Config.HubIconCorner or "BR"] or cornerMap.BR
     openBtn.BackgroundColor3 = C.bg2
     openBtn.AutoButtonColor = false
     openBtn.Text = ""
@@ -2916,7 +4400,7 @@ local function createMainGUI()
         icon.Parent = openBtn
         addCorner(icon, UDim.new(1, 0))
     else
-        local fallback = newLabel(openBtn, "⚡", FONT_B, 20, C.text, Enum.TextXAlignment.Center)
+        local fallback = newLabel(openBtn, "⚡", FONT_B, math.floor(iconSize * 0.65), C.text, Enum.TextXAlignment.Center)
         fallback.Size = UDim2.fromScale(1, 1)
         fallback.ZIndex = 11
     end
@@ -2931,6 +4415,8 @@ local function createMainGUI()
         openBtn.Visible = not state
     end
 
+    hubMenuToggle = function() setMenu(not main.Visible) end
+
     closeBtn.MouseButton1Click:Connect(function() setMenu(false) end)
     openBtn.MouseButton1Click:Connect(function()
         if not wasMoved() then setMenu(true) end
@@ -2942,6 +4428,7 @@ local function createMainGUI()
 end
 
 -- ========== START ==========
+if Config.AutoDodge then startAutoDodge() end
 genv.HubCleanup = fullUnload
 genv.GunCleanup = fullUnload
 genv.Knife2Cleanup = fullUnload
@@ -2957,6 +4444,7 @@ setupKeybind()
 createMainGUI()
 genv.GunMainGui = MainGui
 startMisc()
+
 
 notify("Loaded", 3)
 print("[CORE] Ready. Q = gun lock, N = knife lock, " .. tostring(Config.Keybind) .. " = flick.")
