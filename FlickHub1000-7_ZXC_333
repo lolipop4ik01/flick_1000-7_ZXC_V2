@@ -118,6 +118,15 @@ local Config = {
     WallDetectDistance = 3.0,
     JumpVelocityThreshold = 20,
     JumpPredictMultiplier = 0.3,
+    GunGeometry = true,
+    GunJumpPredict = true,
+    GunJumpAimOffset = 0.2,
+    GunNeckUp = 1.5,
+    GunKneeDown = 1.5,
+    GunMaxDrop = 6,
+    GunMaxRise = 7,
+    ManualAimKey = "H",
+    ManualAimMaxDist = 500,
     MuzzleForward = 2.5,
     MuzzleUp = 0.5,
     ForceHandleOffset = false,
@@ -218,6 +227,21 @@ local Config = {
     AutoDodgeBlockTime = 0.40,
     AutoDodgeRamp = 0.05,
     AutoDodgeAccel = 60,
+    ESP = false,
+    ESPKey = "H",
+    ESPBox = true,
+    ESPChams = false,
+    ESPChamsTransparency = 0.5,
+    ESPName = true,
+    ESPRole = true,
+    ESPGun = true,
+    ESPBoxColorByRole = true,
+    FixCursorKey = "Backspace",
+    AutoDodgeNames = "ThrowingKnife,ThrownKnife,KnifeProjectile",
+    AutoDodgeMinSpeed = 50,
+    AutoDodgeMaxMiss = 6,
+    AutoDodgeOwnIgnore = 2.0,
+    MouseDebug = true,
 }
 
 local function saveConfig()
@@ -296,6 +320,9 @@ local internalFire = false
 local cachedMurderer = nil
 local hubMenuToggle = nil   -- set by createMainGUI, called by the combo/key in setupKeybind
 local toggleAutoDodge = nil   -- set by the auto-dodge module, called by AutoDodgeKey in setupKeybind
+local toggleESP = nil
+local knifeThrowStamp = 0
+local manualAimPoint = nil
 local MISC_DEFAULT_SPEED = 16
 
 -- ========== HELPERS ==========
@@ -343,55 +370,148 @@ local function getPing()
     return ok and (p / 1000) or 0
 end
 
--- ========== MOUSE LOCK (ratchet-proof) ==========
-local lockDepth = 0
+-- ========== MOUSE LOCK (token-based, heals a stray re-lock) ==========
 local weLocked = false
 local lockSince = 0
+local lockToken = 0
+local gameWantsCenter = false  -- game (first person / shift lock) already had LockCenter before our lock
+local healUntil = 0            -- until this time we undo a LockCenter that appeared after our release
+local healLogged = false
+local stateLogAt = nil         -- one "state now" line 0.3s after a release
+local foreignSince, foreignLogged = nil, false
+local mlog, mlogGui, mlogLabel = {}, nil, nil
 
-local function mouseAcquire()
-    lockDepth = lockDepth + 1
-    if lockDepth == 1 and UIS.MouseBehavior == Enum.MouseBehavior.Default then
-        weLocked = true
-        lockSince = os.clock()
-        pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.LockCenter end)
-    end
+-- logs to F9 AND to a small on-screen box (top-left), so dodge spam can't bury it
+local function mdbg(tag)
+    if not Config.MouseDebug then return end
+    local b = tostring(UIS.MouseBehavior):gsub("Enum%.MouseBehavior%.", "")
+    local line = string.format("%7.2f %-16s %s lock=%s tok=%d busy=%s rmb=%s",
+        os.clock() % 1000, tag, b, tostring(weLocked), lockToken, tostring(cameraBusy),
+        tostring(UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)))
+    print("[MOUSE] " .. line)
+    mlog[#mlog + 1] = line
+    if #mlog > 12 then table.remove(mlog, 1) end
+    pcall(function()
+        if not (mlogGui and mlogGui.Parent) then   -- build the overlay once
+            mlogGui = Instance.new("ScreenGui")
+            mlogGui.Name = "Flick_MouseLog"
+            mlogGui.ResetOnSpawn = false
+            mlogGui.IgnoreGuiInset = true
+            mlogGui.DisplayOrder = 2000
+            mlogGui.Parent = getSafeParent()
+            mlogLabel = Instance.new("TextLabel")
+            mlogLabel.Size = UDim2.fromOffset(560, 190)
+            mlogLabel.Position = UDim2.fromOffset(8, 8)
+            mlogLabel.BackgroundColor3 = Color3.new(0, 0, 0)
+            mlogLabel.BackgroundTransparency = 0.4
+            mlogLabel.TextColor3 = Color3.new(1, 1, 1)
+            mlogLabel.Font = Enum.Font.Code
+            mlogLabel.TextSize = 12
+            mlogLabel.TextXAlignment = Enum.TextXAlignment.Left
+            mlogLabel.TextYAlignment = Enum.TextYAlignment.Top
+            mlogLabel.Parent = mlogGui
+        end
+        mlogLabel.Text = table.concat(mlog, "\n")
+    end)
 end
 
-local function mouseRelease(force)
-    lockDepth = force and 0 or math.max(0, lockDepth - 1)
-    if lockDepth == 0 and weLocked then
-        weLocked = false
-        pcall(function()
-            UIS.MouseBehavior = UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
-                and Enum.MouseBehavior.LockCurrentPosition
-                or Enum.MouseBehavior.Default
-        end)
+-- what the cursor does when we are NOT locking it: never trusts the "game wants center" snapshot
+local UserGameSettings = UserSettings():GetService("UserGameSettings")
+
+local function gameOwnsCenter()
+    local ok, rot = pcall(function() return UserGameSettings.RotationType end)
+    if ok and rot == Enum.RotationType.CameraRelative then return true end
+    return LocalPlayer.CameraMode == Enum.CameraMode.LockFirstPerson
+end
+local function restingBehavior()
+        -- НЕ возвращаем LockCenter сами: если игра хочет центр, её камерный
+    -- модуль поставит его сам на следующем кадре. Иначе мышь залипает.
+    if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+        return Enum.MouseBehavior.LockCurrentPosition
     end
+    return Enum.MouseBehavior.Default
+end
+
+local function mouseAcquire()
+    if not weLocked then   -- snapshot only when WE don't own the lock yet
+        gameWantsCenter = (UIS.MouseBehavior == Enum.MouseBehavior.LockCenter)
+    end
+    lockToken = lockToken + 1
+    weLocked = true
+    lockSince = os.clock()
+    healUntil = 0
+    pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.LockCenter end)
+    mdbg("acquire")
+    return lockToken
+end
+
+-- token nil = never acquired -> nothing. stale token = a newer lock owns it -> nothing. force skips both.
+local function mouseRelease(token, force)
+	if not force then
+		if not token then return end
+		if token ~= lockToken then mdbg("release SKIPPED stale") return end
+	end
+	weLocked = false
+	healUntil = os.clock() + 0.5  -- FIX: возвращаем heal на 0.5с, чтобы добить чужой лок после флика
+	healLogged = false
+	stateLogAt = os.clock() + 0.3
+	pcall(function() UIS.MouseBehavior = restingBehavior() end)
+	mdbg(force and "release FORCED" or "release")
 end
 
 local function fixCursor()
-    lockDepth = 0
+    lockToken = lockToken + 1            -- kills any release still in flight
     weLocked = false
+    gameWantsCenter = false
+    healUntil = 0
     pcall(function()
         UIS.MouseBehavior = UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
             and Enum.MouseBehavior.LockCurrentPosition
             or Enum.MouseBehavior.Default
     end)
+    mdbg("fixCursor")
 end
 
 local function withCameraControl(fn)
-    mouseAcquire()
+    local token = mouseAcquire()
     RS.RenderStepped:Wait()
     local ok, err = pcall(fn)
-    mouseRelease()
+    mouseRelease(token)
     return ok, err
 end
 
 pcall(function() RS:UnbindFromRenderStep("HubMouseHold") end)
 RS:BindToRenderStep("HubMouseHold", Enum.RenderPriority.Camera.Value + 1, function()
-    if weLocked and UIS.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
-        UIS.MouseBehavior = Enum.MouseBehavior.LockCenter
-    end
+	if weLocked and cameraBusy then
+		if UIS.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+			UIS.MouseBehavior = Enum.MouseBehavior.LockCenter   -- keep the lock during a flick
+		end
+		foreignSince = nil
+		return
+	end
+
+	local now = os.clock()
+	local want = restingBehavior()
+	
+	-- FIX: Always enforce resting behavior if the game doesn't want center
+	-- Если мы не фликаем и игра не в first-person/shift-lock, всегда держим курсор в want (Default)
+	if UIS.MouseBehavior ~= want and not gameOwnsCenter() then
+		UIS.MouseBehavior = want
+		if not healLogged then healLogged = true mdbg("HEAL (re-lock undone)") end
+	end
+
+	if stateLogAt and now >= stateLogAt then stateLogAt = nil mdbg("state +0.3s") end
+
+	-- debug: LockCenter held by someone else (not us, not the game's snapshot) for 0.5s
+	if Config.MouseDebug and UIS.MouseBehavior == Enum.MouseBehavior.LockCenter and not gameWantsCenter then
+		foreignSince = foreignSince or now
+		if now - foreignSince > 0.5 and not foreignLogged then
+			foreignLogged = true
+			mdbg("FOREIGN LockCenter")
+		end
+	else
+		foreignSince, foreignLogged = nil, false
+	end
 end)
 
 local function getTargetDistance(player)
@@ -447,6 +567,34 @@ local function makeRayParams(forLineOfSight)
     return rp
 end
 
+-- (g) marker is created in setManualAim, destroyed here
+local function clearManualAim(onlyIf)
+    if onlyIf and manualAimPoint ~= onlyIf then return end -- only clear the point we actually used
+    manualAimPoint = nil
+end
+
+local function setManualAim()
+    local cam = WS.CurrentCamera
+    if not cam then return end
+    local maxD = Config.ManualAimMaxDist or 500
+    local origin, look = cam.CFrame.Position, cam.CFrame.LookVector
+
+    -- makeRayParams already ignores all characters (incl. yours) and the FlickESP folder
+    local hit = WS:Raycast(origin, look * maxD, makeRayParams(false))
+    manualAimPoint = hit and hit.Position or (origin + look * maxD) -- miss = point N studs ahead
+
+    print(string.format("[MANUAL] point set (%.1f, %.1f, %.1f)", manualAimPoint.X, manualAimPoint.Y, manualAimPoint.Z))
+end
+
+local function toggleManualAim()
+    if manualAimPoint then
+        clearManualAim()
+        print("[MANUAL] cancelled")
+    else
+        setManualAim()
+    end
+end
+
 -- ========== SINGLE MOTION TRACKER (ONE Heartbeat) ==========
 -- Key = Instance (HumanoidRootPart). Used by the knife regression AND the gun's velocity smoothing.
 local MotionData = {}
@@ -482,8 +630,12 @@ if genv.HubHeartbeatConn then
 end
 genv.HubHeartbeatConn = RS.Heartbeat:Connect(function()
     if not alive() then return end
-    if weLocked and (not cameraBusy or os.clock() - lockSince > 8) then
-        mouseRelease(true)
+    local ch = LocalPlayer.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local noChar = not (ch and hum and hum.Health > 0)
+    if weLocked and (noChar or not cameraBusy or os.clock() - lockSince > 5) then
+        mdbg("WATCHDOG releasing")
+        mouseRelease(nil, true)
     end
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer and p.Character then
@@ -952,6 +1104,7 @@ end)
 
 -- ========== GUN: prediction ==========
 -- Smoothed velocity comes from the shared tracker (per-player history), not a private cache.
+local GunGeo = {}
 local velocityCache = setmetatable({}, { __mode = "k" })
 local function getSmoothedVelocity(part)
     if not Config.VelocitySmooth then return part.AssemblyLinearVelocity end
@@ -1000,6 +1153,11 @@ local function getPredictedPosition(part)
     if Config.PredictOp == "Divide" then
         if mxz > 0 then mxz = 1 / mxz else mxz = 0 end
         if my > 0 then my = 1 / my else my = 0 end
+    end
+    if Config.GunGeometry and GunGeo.predict then
+    local lead = math.min(mxz + (Config.PingComp and getPing() * 0.5 or 0), 1)
+    local gp = GunGeo.predict(part, lead)
+    if gp then return gp end
     end
     local offset = Vector3.new(vel.X * mxz, vel.Y * my, vel.Z * mxz)
     if Config.PingComp then
@@ -1208,7 +1366,35 @@ local function scheduleUnequip()
     end)
 end
 
+-- manual point flick: no murderer lookup, no prediction, no env raise, no self-vel comp = exactly the point
+local function flickToPoint(point)
+    local cam = workspace.CurrentCamera
+    local hasGun = forceEquipGun()
+    if not hasGun then task.wait(0.05); hasGun = forceEquipGun() end
+    if not hasGun then print("[MANUAL] no gun, point kept") return end
+    task.wait(0.05)
+    local remote = findShootRemote(false)
+    if not remote then print("[MANUAL] no Shoot remote, point kept") return end
+
+    local accumX, accumY = 0, 0
+    if Config.VisualFlick then
+        if not sensitivityMeasured then calibrateSensitivity() end
+        accumX, accumY = aimLoop(function() return point end) -- same camera glide, fixed target
+    end
+
+    local muzzlePos = getMuzzlePosition(point) or cam.CFrame.Position
+    if Config.AutoShoot then
+        fireShoot(remote, CFrame.lookAt(muzzlePos, point), CFrame.new(point)) -- the shot goes via these CFrames, camera accuracy doesn't matter
+        scheduleUnequip()
+    end
+    clearManualAim(point) -- (f) consume: only after we got past the "can we shoot" checks
+
+    if Config.VisualFlick then smoothReturn(accumX, accumY) end
+end
+
 local function flickInner()
+    local mp = manualAimPoint
+    if mp then return flickToPoint(mp) end
     local murderer = cachedMurderer or findTarget()
     if not murderer then return end
     local cam = workspace.CurrentCamera
@@ -1298,7 +1484,7 @@ end
 local function flickToMurderer()
     if not Config.Enabled or isFlicking then return end
 
-    if Config.WallCheck and (Config.GunWaitReappear or 0) > 0 and not gunHasShot() then
+    if Config.WallCheck and (Config.GunWaitReappear or 0) > 0 and not gunHasShot() and not manualAimPoint then
         isFlicking = true
         local deadline = os.clock() + Config.GunWaitReappear
         while alive() and os.clock() < deadline and not gunHasShot() do RS.Heartbeat:Wait() end
@@ -1314,12 +1500,12 @@ local function flickToMurderer()
 
     isFlicking = true
     cameraBusy = true
-    local ok, err
-    if Config.VisualFlick then
-        ok, err = withCameraControl(flickInner)
-    else
-        ok, err = pcall(flickInner)
-    end
+local ok, err
+if Config.VisualFlick then
+    ok, err = withCameraControl(flickInner)
+else
+    ok, err = pcall(flickInner)
+end
     isFlicking = false
     cameraBusy = false
     if not ok then warn("[CORE] FLICK: " .. tostring(err)) end
@@ -1720,16 +1906,92 @@ local function getKnifePredictedPos(target, originPos)
     }
 end
 
+-- ========== GUN: geometry-aware prediction (reuses KJ.profile / KJ.rhythm / KJ.sim) ==========
+function GunGeo.predict(part, lead)
+    local char = part.Parent
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local m = hrp and MotionData[hrp]
+    if not (hrp and hum and m and #m.hist >= 3) then return nil end
+
+    local now, pos = tick(), hrp.Position
+    local prof = KJ.profile(char, hrp, hum, m) -- shared per-target cache with the knife, read-only use here
+
+    -- 1. HORIZONTAL: regression velocity (same as the knife), capped
+    local v = regressVelocity(m.hist, now, pos, 0, 0.08)
+    local vxz = Vector3.new(v.X, 0, v.Z)
+    if vxz.Magnitude < 0.01 then
+        local av = hrp.AssemblyLinearVelocity
+        vxz = Vector3.new(av.X, 0, av.Z) -- regression window empty: use the replicated velocity
+    end
+    if vxz.Magnitude > 24 then vxz = vxz.Unit * 24 end
+    local horiz = vxz * lead
+    if horiz.Magnitude > 15 then horiz = horiz.Unit * 15 end
+    local px, pz = pos.X + horiz.X, pos.Z + horiz.Z
+
+    -- 2. VERTICAL: floor / ceiling at the predicted x/z, gravity, spam-jump
+    local g = WS.Gravity
+    if g <= 0 then g = 196.2 end
+    local vy = hrp.AssemblyLinearVelocity.Y
+    if math.abs(vy) < 2 then vy = verticalVelocity(m.hist, now, pos, 0.1) end
+    vy = math.clamp(vy, -150, 150)
+
+    local geo = makeRayParams(false)
+    local standH = m.gStandH or prof.standH -- gun-only calibration (m.gStandH), so the knife's m.standH is never touched
+    local under = WS:Raycast(pos, Vector3.new(0, -14, 0), geo)
+    if under and math.abs(vy) < 1.5 and math.abs(under.Distance - prof.standH) < 0.6 * prof.scale then
+        standH = under.Distance
+        m.gStandH = standH
+    end
+    local airborne = math.abs(vy) > 5 or not under or (under.Distance - standH) > 0.7 * prof.scale
+
+    local gHit = WS:Raycast(Vector3.new(px, pos.Y + 2, pz), Vector3.new(0, -150, 0), geo)
+    local floorY = gHit and gHit.Position.Y or (pos.Y - 10)
+    local cHit = WS:Raycast(Vector3.new(px, pos.Y + 2, pz), Vector3.new(0, 40, 0), geo)
+    local ceilingY = cHit and cHit.Position.Y or (pos.Y + 40)
+    local floorH = floorY + standH
+    local ceilH = math.max(ceilingY - (prof.top + 0.15), floorH) -- HRP can't rise into the ceiling
+
+    local jump, startDelay
+    if Config.GunJumpPredict then
+        local period, v0, lastT = KJ.rhythm(m, now)
+        if period then
+            v0 = math.clamp(v0, 35, 90)
+            jump = { v = v0, rest = math.clamp(period - 2 * v0 / g, 0, 0.3) }
+            if not airborne then
+                local k = math.ceil((now - lastT) / period)
+                startDelay = math.max(0, lastT + k * period - now) -- time until their next jump starts
+            end
+        end
+    end
+    local predHRP = KJ.sim(pos.Y, vy, lead, floorH, ceilH, g, jump, startDelay)
+
+    -- 3. AIM HEIGHT: the chosen part's own offset, clamped to the body band
+    local partOff = part.Position - hrp.Position
+    local up = math.min((Config.GunNeckUp or 1.5) * prof.scale, prof.headC)
+    local down = math.min((Config.GunKneeDown or 1.5) * prof.scale, prof.kneeD)
+    local off = partOff.Y
+    if jump then off = (Config.GunJumpAimOffset or 0.2) * prof.scale end -- spam jumpers: aim centre-mass instead of the part
+    off = math.clamp(off, -down, math.max(up, partOff.Y)) -- upper bound never cuts below the chosen part (Head still works)
+
+    local aimY = predHRP + off
+    local refY = pos.Y + off
+    aimY = math.clamp(aimY,
+        refY - (Config.GunMaxDrop or 6) * prof.scale,
+        refY + (Config.GunMaxRise or 7) * prof.scale)
+    aimY = math.max(floorY + 0.5 * prof.scale, math.min(aimY, ceilingY - 0.5 * prof.scale)) -- never aim into floor/ceiling
+
+    return Vector3.new(px + partOff.X, aimY, pz + partOff.Z) -- partOff.X/Z keeps limb targets on the limb
+end
 -- ========== KNIFE: target selection ==========
 local function getKnifeTarget()
     local myChar = LocalPlayer.Character
     local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
     if not myHRP then return nil end
-
     local cam = WS.CurrentCamera
     if not cam then return nil end
 
-    -- Knife lock (N) beats every mode. Dead / gone / too far: released.
+    -- Лок (N) важнее любого режима. Умер / ушёл далеко / в блеклисте — снимается.
     if lockedKnifeTarget then
         local lp = lockedKnifeTarget
         local keep = false
@@ -1759,7 +2021,94 @@ local function getKnifeTarget()
     local needFov = (mode == "Cursor: FOV")
     local mouse = UIS:GetMouseLocation()
     local fovR = Config.KnifeFovRadius or 250
+    local losParams = Config.KnifeWallCheck and makeRayParams(true) or nil
 
+    -- Сначала все прошедшие фильтры, потом выбор: пиксели сами по себе
+    -- не отличают ближнего от дальнего за ним.
+    local candidates = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character and isAlive(p) and not isBlacklisted(p) then
+            local part = p.Character:FindFirstChild("HumanoidRootPart")
+            if part then
+                local dist = (part.Position - myHRP.Position).Magnitude
+                if dist <= Config.KnifeMaxDistance then
+                    local sp, onScreen = cam:WorldToViewportPoint(part.Position)
+                    local pix = math.sqrt((sp.X - mouse.X) ^ 2 + (sp.Y - mouse.Y) ^ 2)
+                    local pass = true
+                    if needScreen and not onScreen then pass = false end
+                    if needFov and (not onScreen or pix > fovR) then pass = false end
+                    if pass and losParams then
+                        if not knifeCanSee(myHRP.Position, part, losParams) then pass = false end
+                    end
+                    if pass then
+                        candidates[#candidates + 1] = { player = p, pix = pix, world = dist }
+                    end
+                end
+            end
+        end
+    end
+    if #candidates == 0 then return nil end
+
+    if isCursor then
+        -- все в допуске 40px от лучшей пиксельной точки; из них ближайший в мире
+        local minPix = math.huge
+        for _, c in ipairs(candidates) do
+            if c.pix < minPix then minPix = c.pix end
+        end
+        local best, bestWorld = nil, math.huge
+        for _, c in ipairs(candidates) do
+            if c.pix <= minPix + 40 and c.world < bestWorld then
+                bestWorld, best = c.world, c.player
+            end
+        end
+        return best
+    end
+
+    local best, bestWorld = nil, math.huge
+    for _, c in ipairs(candidates) do
+        if c.world < bestWorld then bestWorld, best = c.world, c.player end
+    end
+    return best
+end
+
+-- ========== KNIFE: target selection ==========
+local function getKnifeTarget()
+    local myChar = LocalPlayer.Character
+    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myHRP then return nil end
+    local cam = WS.CurrentCamera
+    if not cam then return nil end
+
+    -- Лок (N) важнее любого режима.
+    if lockedKnifeTarget then
+        local lp = lockedKnifeTarget
+        local keep = false
+        if lp.Parent and isAlive(lp) and not isBlacklisted(lp) then
+            local lhrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+            if lhrp and (lhrp.Position - myHRP.Position).Magnitude <= (Config.KnifeLockMaxDist or 200) then
+                keep = true
+            end
+        end
+        if keep then return lp end
+        print("[KNIFE] LOCK: target lost, back to mode")
+        lockedKnifeTarget = nil
+    end
+
+    local mode = Config.KnifeTargetMode or "Self: 360"
+
+    if mode == "Custom" then
+        if Config.KnifeCustomName and Config.KnifeCustomName ~= "" then
+            local p = Players:FindFirstChild(Config.KnifeCustomName)
+            if p and p ~= LocalPlayer and isAlive(p) and not isBlacklisted(p) then return p end
+        end
+        return nil
+    end
+
+    local isCursor = mode:sub(1, 6) == "Cursor"
+    local needScreen = (mode == "Cursor: Screen") or (mode == "Self: Screen")
+    local needFov = (mode == "Cursor: FOV")
+    local mouse = UIS:GetMouseLocation()
+    local fovR = Config.KnifeFovRadius or 250
     local losParams = Config.KnifeWallCheck and makeRayParams(true) or nil
 
     local candidates = {}
@@ -1769,15 +2118,13 @@ local function getKnifeTarget()
             if part then
                 local dist = (part.Position - myHRP.Position).Magnitude
                 if dist <= Config.KnifeMaxDistance then
-                    local sp, onScreen = cam:WorldToScreenPoint(part.Position)
+                    local sp, onScreen = cam:WorldToViewportPoint(part.Position)
                     local pix = math.sqrt((sp.X - mouse.X) ^ 2 + (sp.Y - mouse.Y) ^ 2)
                     local pass = true
                     if needScreen and not onScreen then pass = false end
                     if needFov and (not onScreen or pix > fovR) then pass = false end
                     if pass and losParams then
-                        if not knifeCanSee(myHRP.Position, part, losParams) then
-                            pass = false
-                        end
+                        if not knifeCanSee(myHRP.Position, part, losParams) then pass = false end
                     end
                     if pass then
                         candidates[#candidates + 1] = { player = p, pix = pix, world = dist }
@@ -1808,6 +2155,7 @@ local function getKnifeTarget()
     end
     return best
 end
+
 
 -- ========== KNIFE LOCK (N) -> lockedKnifeTarget ==========
 local function knifeLockToggle()
@@ -1864,8 +2212,9 @@ local function doFlick(targetPoint)
     cameraBusy = true
 
     task.spawn(function()
-        mouseAcquire()
+        local token
         local ok, err = pcall(function()
+            token = mouseAcquire()
             local cam = WS.CurrentCamera
             if not cam then return end
 
@@ -1934,7 +2283,7 @@ local function doFlick(targetPoint)
             end
         end)
 
-        mouseRelease()
+        mouseRelease(token)
         cameraBusy = false
         if not ok then warn("[KNIFE FLICK] " .. tostring(err)) end
     end)
@@ -1947,7 +2296,20 @@ local function dispatchRemote(name, args)
     if not alive() then return nil end
 
     if name == "KnifeThrown" then
+        knifeThrowStamp = os.clock()
         if not Config.KnifeEnabled then return nil end
+        local mp = manualAimPoint
+        if mp then
+            if typeof(args[1]) == "CFrame" then args[1] = CFrame.lookAt(args[1].Position, mp) end
+            if typeof(args[2]) == "CFrame" then
+                args[2] = CFrame.new(mp)
+            elseif typeof(args[2]) == "Vector3" then
+                args[2] = mp
+            end
+            clearManualAim(mp)
+            task.spawn(doFlick, mp)
+            return args
+        end
         local target = getKnifeTarget()
         if not target or not target.Character then return nil end
 
@@ -2540,10 +2902,13 @@ end
 -- ========== KEYBINDS (one InputBegan connection) ==========
 local BIND_DEFS = {
     autododge = { key = "AutoDodgeKey", label = "🗡️ AUTO-DODGE KEY: " },
+    esp = { key = "ESPKey", label = "👁️ ESP KEY: " },
+    fixcursor = { key = "FixCursorKey", label = "🖱️ FIX CURSOR KEY: " },
     flick = { key = "Keybind", label = "⌨️ FLICK KEY: " },
     lock = { key = "LockKey", label = "🔒 GUN LOCK KEY: " },
     knifelock = { key = "KnifeLockKey", label = "🔪 KNIFE LOCK KEY: " },
     knifelist = { key = "KnifeTargetKey", label = "🎯 KNIFE LIST KEY: " },
+    manualaim = { key = "ManualAimKey", label = "📍 MANUAL AIM KEY: " },
 }
 local waitingBind = nil
 local bindButtons = {}
@@ -2615,8 +2980,20 @@ local function setupKeybind()
             task.spawn(openKnifeTargetList)
             return
         end
-         if matches(Config.AutoDodgeKey) then
+        if matches(Config.ManualAimKey) then
+            toggleManualAim()
+            return
+        end
+        if matches(Config.AutoDodgeKey) then
             task.spawn(toggleAutoDodge)
+            return
+        end
+        if matches(Config.ESPKey) then
+            task.spawn(toggleESP)
+            return
+        end
+        if matches(Config.FixCursorKey) then
+            fixCursor()
             return
         end
         if matches(Config.Keybind) then
@@ -2986,20 +3363,27 @@ function AD.partOf(root)
     return nil
 end
 
-function AD.consider(inst, announce)
-    if not (inst:IsA("BasePart") or inst:IsA("Model")) then return end
-    if not AD.nameIsKnife(inst.Name) then return end
-    local skip = AD.excluded(inst)
-    if announce then
-        AD.log("knife-named %s | %s | excluded=%s", inst.ClassName, AD.chain(inst), tostring(skip))
+-- exact-name whitelist from Config.AutoDodgeNames; re-parsed only when the string changes
+function AD.nameSet()
+    local s = Config.AutoDodgeNames or ""
+    if AD._namesRaw ~= s then
+        AD._namesRaw = s
+        AD._names = {}
+        for n in string.gmatch(s, "[^,%s]+") do AD._names[n] = true end
     end
-    if skip then return end
-    local root = AD.rootOf(inst)
-    if AD.k[root] then return end
+    return AD._names
+end
+
+function AD.consider(inst, announce)
+    if not AD.nameSet()[inst.Name] then return end                 -- exact name only
+    if not (inst:IsA("BasePart") or inst:IsA("Model")) then return end
+    if AD.excluded(inst) then return end                           -- tools / characters never count
+    if AD.k[inst] then return end
     AD.seq = AD.seq + 1
-    AD.k[root] = { id = AD.seq, root = root, ups = {}, born = os.clock() }
+    AD.k[inst] = { id = AD.seq, root = inst, ups = {}, born = os.clock() }
+    AD.seenAt = os.clock()                                         -- for the "3s, nothing found" warning
     if announce then
-        AD.log("TRACK #%d %s | %s | matched=true | kids: %s", AD.seq, root.ClassName, AD.chain(root), AD.kids(root))
+        AD.log("TRACK #%d %s | %s | kids: %s", AD.seq, inst.ClassName, AD.chain(inst), AD.kids(inst))
     end
 end
 
@@ -3047,7 +3431,7 @@ function AD.estimate(e, now)
         local span = d.Magnitude
         if span >= 0.4 and dt > 0.004 then
             local raw = span / dt
-            if raw < ks * 0.4 then
+                    if raw < (Config.AutoDodgeMinSpeed or ks * 0.4) then
                 e.vel = nil
                 return nil, string.format("too slow (%.0f studs/s), not a projectile", raw)
             end
@@ -3239,14 +3623,44 @@ function AD.me(c, t, opt)
     return me.X + vx * t, y, me.Z + vz * t
 end
 
+local AD_WALL_R = 0.3
+
+function AD.wallStop(e, c)
+    local V = e.V
+    local speed = V.Magnitude
+    if speed < 1 then return nil end
+    local dir = V / speed
+    local len = speed * (c.T + c.lat) + 2
+
+    local filter = buildCharFilter()
+    filter[#filter + 1] = e.root
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = filter
+    rp.RespectCanCollide = true
+    rp.IgnoreWater = true
+
+    local best
+    local ray = Workspace:Raycast(e.K0, dir * len, rp)
+    if ray then best = ray.Distance - AD_WALL_R end
+
+    local ok, sp = pcall(function() return Workspace:Spherecast(e.K0, AD_WALL_R, dir * len, rp) end)
+    if ok and sp and sp.Distance > 0.05 then
+        if not best or sp.Distance < best then best = sp.Distance end
+    end
+    return best and math.max(best, 0)
+end
+
 function AD.clearance(c, opt, margin)
     local K0, V = c.K0, c.V
     local yb, yt = -c.below, c.above
     local best, tUnsafe, tHit = math.huge, nil, nil
+    local stopS = c.wallStop and (c.wallStop / math.max(V.Magnitude, 1e-3))
     local t = -c.lat
     while t <= c.T do
         local mx, my, mz = AD.me(c, t, opt)
         local s = t + c.lat
+            if stopS and s >= stopS then break end
         local rx = K0.X + V.X * s - mx
         local ry = K0.Y + V.Y * s - my
         local rz = K0.Z + V.Z * s - mz
@@ -3267,6 +3681,11 @@ function AD.decide(e, c)
     local margin = Config.AutoDodgeMargin
     c.K0, c.V = e.K0, e.V
     c.T = math.clamp(e.dist / math.max(e.closing, 20) - c.lat + 0.3, 0.3, 1.2)
+    c.wallStop = AD.wallStop(e, c)
+    if c.wallStop and not e.wallLogged then
+        e.wallLogged = true
+        AD.log("#%d wall stops knife at %.1f studs (me at %.1f)", e.id, c.wallStop, e.dist)
+    end
     local toMe = c.me - e.K0
     local opts = AD.buildOptions(c, e.V, toMe)
 
@@ -3302,7 +3721,11 @@ function AD.decide(e, c)
         f3(base.tUnsafe), f3(base.tHit))
 
     local function out(opt, why)
-        AD.log("%s -> %s", head, why)
+        local t = os.clock()
+        if opt or t - (AD.lastDecideLog or 0) > 0.1 then   -- ACT always logs, the rest max 10 lines/s
+            AD.lastDecideLog = t
+            AD.log("%s -> %s", head, why)
+        end
         return opt, why
     end
 
@@ -3405,22 +3828,51 @@ function AD.step()
     local m = samplePosition(hrp)
     if AD.key then return end
 
+    -- 3s after MY throw nothing from the whitelist appeared -> print what the knife is really called
+    if knifeThrowStamp > 0 and AD.warnedFor ~= knifeThrowStamp and now - knifeThrowStamp > 3 then
+        AD.warnedFor = knifeThrowStamp
+        if (AD.seenAt or 0) < knifeThrowStamp then
+            local found = {}
+            for _, c in ipairs(Workspace:GetChildren()) do   -- direct children, one-off
+                if AD.nameIsKnife(c.Name) then found[#found + 1] = c.Name .. "[" .. c.ClassName .. "]" end
+            end
+            warn("[DODGE] no tracked knife 3s after your throw. tracking: " .. tostring(Config.AutoDodgeNames)
+                .. " | knife-named in Workspace now: " .. (#found > 0 and table.concat(found, ", ") or "none"))
+        end
+    end
+
     local pick, pickTti
     local myPos = hrp.Position
     for root, e in pairs(AD.k) do
         local vel, why = AD.estimate(e, now)
-        if vel then
+
+        -- a knife that appears right after MY throw, near me, is mine: never dodge it
+        if not e.ownChecked and e.first then
+            e.ownChecked = true
+            local dt = e.born - knifeThrowStamp
+            if dt >= 0 and dt < (Config.AutoDodgeOwnIgnore or 2) and (e.first - myPos).Magnitude < 30 then
+                e.own = true
+            end
+        end
+
+        if e.own then
+            why = "my own knife"
+        elseif vel then
             local lu = e.ups[#e.ups]
             local K0 = lu.p + vel * math.min(now - lu.t, 0.3)
             local toMe = myPos - K0
             local dist = toMe.Magnitude
             local closing = vel:Dot(toMe) / math.max(dist, 1e-3)
+            local dirU = vel.Unit
+            local perp = (toMe - dirU * toMe:Dot(dirU)).Magnitude   -- how far its path passes from me
             if AD.handled[root] then
                 why = "already dodged"
             elseif dist > Config.AutoDodgeRange then
                 why = string.format("out of range (%.0f studs)", dist)
-            elseif closing <= 0 and dist > 3.5 then
+            elseif closing <= 0 then                                 -- no more "dist < 3.5" exception
                 why = string.format("flying away (dist %.1f)", dist)
+            elseif perp > (Config.AutoDodgeMaxMiss or 6) then
+                why = string.format("not aimed at me (misses by %.1f)", perp)
             else
                 local tti = dist / math.max(closing, 1)
                 if not pickTti or tti < pickTti then
@@ -3429,16 +3881,21 @@ function AD.step()
                 end
             end
         end
-        if why ~= e.why then
-            e.why = why
-            if why and why ~= "waiting for history" then AD.log("#%d skip: %s", e.id, why) end
+
+        -- log only when the KIND of reason changes (text before the "("), and skip pure noise
+        local key = why and why:match("^[%a ]+") or "none"
+        if key ~= e.whyKey then
+            e.whyKey = key
+            if why and why ~= "waiting for history" and not why:find("^too slow") and not why:find("^stalled") then
+                AD.log("#%d skip: %s", e.id, why)
+            end
         end
     end
     if not pick then return end
 
     if now - AD.lastAct < math.max(Config.AutoDodgeCooldown, Config.AutoDodgeHold or 0.26) then
-        if pick.why ~= "cooldown" then
-            pick.why = "cooldown"
+        if not pick.cdLogged then               -- once per knife, not every frame
+            pick.cdLogged = true
             AD.log("#%d skip: cooldown", pick.id)
         end
         return
@@ -3454,9 +3911,9 @@ local function startAutoDodge()
     if autoDodgeOn then return end
     autoDodgeOn = true
     AD.k, AD.key, AD.lastAct = {}, nil, 0
-    for _, inst in ipairs(Workspace:GetDescendants()) do AD.consider(inst, false) end
+    for _, inst in ipairs(Workspace:GetChildren()) do AD.consider(inst, false) end
 
-    AD.conns[#AD.conns + 1] = Workspace.DescendantAdded:Connect(function(inst)
+    AD.conns[#AD.conns + 1] = Workspace.ChildAdded:Connect(function(inst)
         if alive() and autoDodgeOn then AD.consider(inst, true) end
     end)
     AD.conns[#AD.conns + 1] = RS.Stepped:Connect(function()
@@ -3496,6 +3953,339 @@ end
 toggleAutoDodge = function()
     if autoDodgeOn then stopAutoDodge() else startAutoDodge() end
     Config.AutoDodge = autoDodgeOn
+    saveConfig()
+end
+
+-- ========== ESP (players + dropped gun) ==========
+local E = {
+    on = false, gen = 0,
+    gui = nil, hlFolder = nil, conn = nil,
+    objs = {},       -- [player] = { box, stroke, name, role, hl }
+    gunObj = nil,
+    roles = {},      -- [playerName] = { role, dead } parsed from GetPlayerData
+    final = {},      -- [player] = final role (after tool checks)
+    gun = nil,       -- dropped gun object
+    remote = nil, seen = {}, lastErr = nil,
+    colors = {
+        sheriff  = Color3.fromRGB(80, 140, 255),
+        murderer = Color3.fromRGB(255, 80, 80),
+        innocent = Color3.fromRGB(100, 220, 140),
+        hero     = Color3.fromRGB(255, 200, 80),
+    },
+    names = { sheriff = "Sheriff", murderer = "Murderer", innocent = "Innocent", hero = "Hero" },
+    gunColor = Color3.fromRGB(255, 200, 80),
+}
+
+-- role cache: one GetPlayerData call, parsed into E.roles (runs every ~2s)
+function E.refreshRoles()
+    if not (E.remote and E.remote.Parent) then
+        local r = ReplicatedStorage:FindFirstChild("GetPlayerData", true)
+        E.remote = (r and r:IsA("RemoteFunction")) and r or nil
+    end
+    if not E.remote then E.roles = {} return end
+    local ok, data = pcall(function() return E.remote:InvokeServer() end)
+    if not (ok and type(data) == "table") then E.roles = {} return end
+    local out = {}
+    for name, d in pairs(data) do
+        if type(d) == "table" then
+            local raw = tostring(d.Role or "")
+            if not E.seen[raw] then E.seen[raw] = true print("[ESP] role string seen: '" .. raw .. "'") end -- check these in F9
+            local low = raw:lower()
+            local role = "innocent"
+            if low:find("murder") or d.RoleId == 1 then role = "murderer"   -- RoleId 1 = murderer, same as findTarget()
+            elseif low:find("sheriff") then role = "sheriff"
+            elseif low:find("hero") then role = "hero" end
+            out[name] = { role = role, dead = (d.Killed or d.Dead) and true or false }
+        end
+    end
+    E.roles = out
+end
+
+-- final role per player: remote role + tool checks (hero rule + fallback)
+function E.classify(p)
+    local char, bp = p.Character, p:FindFirstChild("Backpack")
+    local hasKnife = (char and char:FindFirstChild("Knife")) or (bp and bp:FindFirstChild("Knife"))
+    local hasGun   = (char and char:FindFirstChild("Gun"))   or (bp and bp:FindFirstChild("Gun"))
+    local info = E.roles[p.Name]
+    local role = info and info.role
+    if not role then                                   -- remote failed / player not listed: guess from tools
+        if hasKnife then return "murderer" end
+        if hasGun then return "sheriff" end            -- can't tell sheriff from hero this way
+        return "innocent"
+    end
+    if role == "innocent" then
+        if hasKnife then return "murderer" end         -- role table can lag at round start
+        if hasGun then return "hero" end               -- innocent holding a gun = hero
+    end
+    return role
+end
+
+-- true if inst sits inside a character or a Backpack (so it's not a dropped gun)
+function E.inHolder(inst)
+    local a = inst
+    while a and a ~= WS do
+        if a.Name == "Backpack" then return true end
+        if a:IsA("Model") and (a:FindFirstChildOfClass("Humanoid") or Players:GetPlayerFromCharacter(a)) then return true end
+        a = a.Parent
+    end
+    return false
+end
+
+-- same lookup order as the farm script's findGunDropParts
+function E.findGunDrop()
+    for _, c in ipairs(WS:GetChildren()) do
+        if c.Name == "GunDrop" and not E.inHolder(c) then return c end
+    end
+    for _, top in ipairs(WS:GetChildren()) do
+        if top:IsA("Model") then
+            local g = top:FindFirstChild("GunDrop")
+            if g and not E.inHolder(g) then return g end
+        end
+    end
+    for _, c in ipairs(WS:GetChildren()) do
+        if c:IsA("Tool") and c.Name:lower():find("gun") and not E.inHolder(c) then return c end
+    end
+    return nil
+end
+
+-- scanner (every 0.5s): roles + gun drop
+function E.scan()
+    local f = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then f[p] = E.classify(p) end
+    end
+    E.final = f
+    E.gun = E.findGunDrop()
+end
+
+-- world centre + size of the gun object (Part / Model / Tool)
+function E.objBounds(obj)
+    if obj:IsA("BasePart") then return obj.Position, math.max(obj.Size.X, obj.Size.Y, obj.Size.Z) end
+    if obj:IsA("Model") then
+        local cf, sz = obj:GetBoundingBox()
+        return cf.Position, math.max(sz.X, sz.Y, sz.Z)
+    end
+    local part = obj:FindFirstChild("Handle") or obj:FindFirstChildWhichIsA("BasePart", true)
+    if part then return part.Position, math.max(part.Size.X, part.Size.Y, part.Size.Z) end
+    return nil
+end
+
+-- GUI pieces
+function E.newLabel()
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.AnchorPoint = Vector2.new(0.5, 1)              -- bottom-centre anchored, so text sits above its point
+    l.Size = UDim2.fromOffset(220, 14)
+    l.Font = Enum.Font.GothamBold
+    l.TextSize = 13
+    l.TextStrokeTransparency = 0.4
+    l.Text = ""
+    l.Visible = false
+    l.Parent = E.gui
+    return l
+end
+
+function E.newSet()
+    local box = Instance.new("Frame")
+    box.BackgroundTransparency = 1
+    box.BorderSizePixel = 0
+    box.Visible = false
+    box.Parent = E.gui
+    local st = Instance.new("UIStroke")
+    st.Thickness = 1.5
+    st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    st.Parent = box
+    return { box = box, stroke = st, name = E.newLabel(), role = E.newLabel() }
+end
+
+function E.hideSet(o)
+    if not o then return end
+    o.box.Visible = false
+    o.name.Visible = false
+    o.role.Visible = false
+end
+
+function E.hide(p)
+    local o = E.objs[p]
+    if not o then return end
+    E.hideSet(o)
+    if o.hl then o.hl.Enabled = false end
+end
+
+function E.destroyObj(p)
+    local o = E.objs[p]
+    if not o then return end
+    pcall(function() o.box:Destroy() end)
+    pcall(function() o.name:Destroy() end)
+    pcall(function() o.role:Destroy() end)
+    if o.hl then pcall(function() o.hl:Destroy() end) end
+    E.objs[p] = nil
+end
+
+function E.drawPlayer(p, cam)
+    local role = E.final[p]
+    local char = p.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local info = E.roles[p.Name]
+    if not (role and hrp and hum) or hum.Health <= 0 or (info and info.dead) then
+        E.hide(p)
+        return
+    end
+    local color = E.colors[role] or E.colors.innocent
+    local o = E.objs[p]
+    if not o then o = E.newSet(); E.objs[p] = o end
+
+    -- chams: one Highlight per player, created once, only updated after that
+    if Config.ESPChams then
+        local hl = o.hl
+        if not (hl and hl.Parent) then
+            hl = Instance.new("Highlight")
+            hl.Name = "FlickESP_HL"
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.Parent = E.hlFolder
+            o.hl = hl
+        end
+        if hl.Adornee ~= char then hl.Adornee = char end
+        hl.FillColor = color
+        hl.OutlineColor = color
+        hl.FillTransparency = Config.ESPChamsTransparency
+        hl.OutlineTransparency = 0
+        hl.Enabled = true
+    elseif o.hl then
+        o.hl.Enabled = false
+    end
+
+    -- 2D box from the character's top and bottom projected to the screen
+    local cf, size = char:GetBoundingBox()
+    local half = Vector3.new(0, size.Y / 2, 0)
+    local a = cam:WorldToViewportPoint(cf.Position + half)
+    local b = cam:WorldToViewportPoint(cf.Position - half)
+    if a.Z <= 0 or b.Z <= 0 then E.hideSet(o) return end   -- behind the camera
+    local top = math.min(a.Y, b.Y)
+    local h = math.abs(b.Y - a.Y)
+    if h < 4 then E.hideSet(o) return end
+    local w = h * 0.55                                      -- width = fraction of height
+    local cx = (a.X + b.X) / 2
+
+    if Config.ESPBox then
+        o.box.Position = UDim2.fromOffset(math.floor(cx - w / 2), math.floor(top))
+        o.box.Size = UDim2.fromOffset(math.floor(w), math.floor(h))
+        o.stroke.Color = Config.ESPBoxColorByRole and color or Color3.new(1, 1, 1)
+        o.box.Visible = true
+    else
+        o.box.Visible = false
+    end
+
+    -- text stack grows upward from the box top: name first, role above it
+    local y, x = top - 2, math.floor(cx)
+    if Config.ESPName then
+        o.name.Text = p.Name
+        o.name.TextColor3 = color
+        o.name.Position = UDim2.fromOffset(x, math.floor(y))
+        o.name.Visible = true
+        y = y - 14
+    else
+        o.name.Visible = false
+    end
+    if Config.ESPRole then
+        o.role.Text = E.names[role] or role
+        o.role.TextColor3 = color
+        o.role.Position = UDim2.fromOffset(x, math.floor(y))
+        o.role.Visible = true
+    else
+        o.role.Visible = false
+    end
+end
+
+function E.drawGun(cam)
+    local o, g = E.gunObj, E.gun
+    if not o then return end
+    if not (Config.ESPGun and g and g.Parent) then E.hideSet(o) return end
+    local pos, size = E.objBounds(g)
+    if not pos then E.hideSet(o) return end
+    local c = cam:WorldToViewportPoint(pos)
+    if c.Z <= 0 then E.hideSet(o) return end
+    local r = math.clamp(size, 1, 6) / 2                    -- clamp so a huge invisible part can't make a giant box
+    local edge = cam:WorldToViewportPoint(pos + cam.CFrame.RightVector * r)
+    local pr = math.max(math.abs(edge.X - c.X), 6)          -- screen-space radius, min 6px
+    o.box.Position = UDim2.fromOffset(math.floor(c.X - pr), math.floor(c.Y - pr))
+    o.box.Size = UDim2.fromOffset(math.floor(pr * 2), math.floor(pr * 2))
+    o.stroke.Color = E.gunColor
+    o.box.Visible = true
+    o.name.Text = "GUN"
+    o.name.TextColor3 = E.gunColor
+    o.name.Position = UDim2.fromOffset(math.floor(c.X), math.floor(c.Y - pr - 2))
+    o.name.Visible = true
+    o.role.Visible = false
+end
+
+function E.render()
+    local cam = WS.CurrentCamera
+    if not cam then return end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then E.drawPlayer(p, cam) end
+    end
+    for p in pairs(E.objs) do                               -- players who left
+        if not p.Parent then E.destroyObj(p) end
+    end
+    E.drawGun(cam)
+end
+
+local function stopESP()
+    E.on = false
+    E.gen = E.gen + 1                                       -- makes the timer loops exit
+    if E.conn then E.conn:Disconnect(); E.conn = nil end
+    for p in pairs(E.objs) do E.destroyObj(p) end
+    if E.gui then pcall(function() E.gui:Destroy() end); E.gui = nil end
+    if E.hlFolder then pcall(function() E.hlFolder:Destroy() end); E.hlFolder = nil end
+    E.objs, E.final, E.roles, E.gun, E.gunObj = {}, {}, {}, nil, nil
+end
+
+local function startESP()
+    if E.on then return end
+    E.on = true
+    E.gen = E.gen + 1
+    local gen = E.gen
+    -- clean leftovers from a previous run
+    pcall(function() local old = getSafeParent():FindFirstChild("Flick_ESP"); if old then old:Destroy() end end)
+    pcall(function() local old = WS:FindFirstChild("FlickESP_Chams"); if old then old:Destroy() end end)
+
+    E.gui = Instance.new("ScreenGui")
+    E.gui.Name = "Flick_ESP"
+    E.gui.ResetOnSpawn = false
+    E.gui.IgnoreGuiInset = true
+    E.gui.DisplayOrder = 5                                  -- under the hub menu (999)
+    E.gui.Parent = getSafeParent()
+    E.hlFolder = Instance.new("Folder")                     -- Highlights live in Workspace so they always render
+    E.hlFolder.Name = "FlickESP_Chams"
+    E.hlFolder.Parent = WS
+    E.objs, E.roles, E.final, E.gun = {}, {}, {}, nil
+    E.gunObj = E.newSet()
+
+    task.spawn(function()                                   -- role cache, every ~2s
+        while alive() and E.on and E.gen == gen do
+            pcall(E.refreshRoles)
+            task.wait(2)
+        end
+    end)
+    task.spawn(function()                                   -- hero check + gun scan, every 0.5s
+        while alive() and E.on and E.gen == gen do
+            pcall(E.scan)
+            task.wait(0.5)
+        end
+    end)
+    E.conn = RS.RenderStepped:Connect(function()
+        if not (alive() and E.on) then return end
+        local ok, err = pcall(E.render)
+        if not ok and err ~= E.lastErr then E.lastErr = err; warn("[ESP] " .. tostring(err)) end
+    end)
+    print("[ESP] ON")
+end
+
+toggleESP = function()
+    if E.on then stopESP() else startESP() end
+    Config.ESP = E.on
     saveConfig()
 end
 
@@ -3575,7 +4365,7 @@ local function fullUnload()
     genv.HubSession = nil
     genv.HubDispatch = nil   -- the hook stays in the metatable but now passes everything through
 
-    for _, key in ipairs({"HubInputConn", "HubHeartbeatConn", "HubCharConn", "GunKeybindConn", "Knife2TargetConn"}) do
+    for _, key in ipairs({"HubInputConn", "HubHeartbeatConn", "HubCharConn", "GunKeybindConn", "Knife2TargetConn", "HubRespawnConn"}) do
         local c = genv[key]
         if c then
             pcall(function() c:Disconnect() end)
@@ -3584,6 +4374,7 @@ local function fullUnload()
     end
 
     pcall(function() stopAutoDodge() end)
+    pcall(stopESP)
     pcall(function()
         local char = LocalPlayer.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -3605,7 +4396,7 @@ local function fullUnload()
 
     pcall(function() RS:UnbindFromRenderStep("HubMouseHold") end)
     pcall(function() RS:UnbindFromRenderStep("HubDodgeInput") end)
-    mouseRelease(true)
+    mouseRelease(nil, true)
 
     pcall(function() if MainGui then MainGui:Destroy() end end)
     pcall(function()
@@ -3625,6 +4416,7 @@ local function fullUnload()
     waitingBind = nil
     lockedGunTarget = nil
     lockedKnifeTarget = nil
+    pcall(clearManualAim)
 
     genv.HubCleanup = nil
     genv.GunCleanup = nil
@@ -3890,6 +4682,9 @@ local function createMainGUI()
             saveConfig()
             if key == "AutoDodge" then
                 if Config.AutoDodge then startAutoDodge() else stopAutoDodge() end
+            end
+                if key == "ESP" then
+                if Config.ESP then startESP() else stopESP() end
             end
         end)
     end
@@ -4178,6 +4973,15 @@ local function createMainGUI()
     addSlider("FALL RAISE", "FallRaise", 0.5, 6.0, 2)
     addSlider("RAY RANGE", "RayCheckRange", 2.0, 15.0, 1)
 
+    addSection("Gun Geometry")
+    addToggle("GUN GEOMETRY (FLOOR/CEILING/GRAVITY)", "GunGeometry")
+    addToggle("GUN SPAM-JUMP PREDICT", "GunJumpPredict")
+    addSlider("GUN SPAM-JUMP AIM OFFSET", "GunJumpAimOffset", -1.5, 1.5, 2, "Misses low -> raise, high -> lower.")
+    addSlider("GUN NECK LIMIT (above centre)", "GunNeckUp", 0.5, 2.5, 2)
+    addSlider("GUN KNEE LIMIT (below centre)", "GunKneeDown", 0.5, 2.5, 2)
+    addSlider("GUN MAX DROP (studs)", "GunMaxDrop", 0, 15, 0)
+    addSlider("GUN MAX RISE (studs)", "GunMaxRise", 0, 10, 0)
+
     addSection("Unequip")
     addToggle("UNEQUIP AFTER SHOT", "UnequipAfterShot")
     addSlider("MIN DELAY (ms)", "UnequipDelayMin", 0, 2000, 0)
@@ -4324,6 +5128,20 @@ local function createMainGUI()
     addSlider("MODEL ACCEL (studs/s2)", "AutoDodgeAccel", 20, 150, 0,
         "Оценка разгона для предсказания. Не влияет на реальное движение.")
 
+    addSlider("DODGE MIN KNIFE SPEED", "AutoDodgeMinSpeed", 20, 120, 0, "Slower parts are ignored. Your knife flies ~96 studs/s.")
+    addSlider("DODGE MAX MISS (studs)", "AutoDodgeMaxMiss", 1, 15, 1, "Knife must be heading within this distance of you, else ignored.")
+
+    addSection("ESP")
+    addToggle("ESP", "ESP")
+    addBindBtn("esp")
+    addToggle("BOX (2D)", "ESPBox")
+    addToggle("BOX COLOR BY ROLE", "ESPBoxColorByRole")
+    addToggle("NAME", "ESPName")
+    addToggle("ROLE", "ESPRole")
+    addToggle("DROPPED GUN", "ESPGun")
+    addToggle("CHAMS (HIGHLIGHT)", "ESPChams")
+    addSlider("CHAMS FILL TRANSPARENCY", "ESPChamsTransparency", 0, 1, 2, "0 = solid fill, 1 = outline only.")
+
     addSection("Actions")
     addBtn("🔫 CHECK MUZZLE", function()
         local eq = forceEquipGun()
@@ -4362,8 +5180,13 @@ local function createMainGUI()
     end)
 
     addBtn("🖱️ FIX CURSOR", function() fixCursor() end)
+    addBindBtn("fixcursor")
+
+    addToggle("MOUSE DEBUG OVERLAY", "MouseDebug")
 
     addBindBtn("flick")
+
+    addBindBtn("manualaim")
 
     addBtn("💀 UNLOAD", function() task.wait(0.3); fullUnload() end)
 
@@ -4429,6 +5252,7 @@ end
 
 -- ========== START ==========
 if Config.AutoDodge then startAutoDodge() end
+if Config.ESP then startESP() end
 genv.HubCleanup = fullUnload
 genv.GunCleanup = fullUnload
 genv.Knife2Cleanup = fullUnload
@@ -4448,3 +5272,24 @@ startMisc()
 
 notify("Loaded", 3)
 print("[CORE] Ready. Q = gun lock, N = knife lock, " .. tostring(Config.Keybind) .. " = flick.")
+
+-- ========== RESPAWN: лок мыши снимаем сами ==========
+local function dropMouseLock(reason)
+    pcall(function() mouseRelease(nil, true) end)
+    pcall(fixCursor)
+    if Config.MouseDebug then print("[MOUSE] lock dropped: " .. tostring(reason)) end
+end
+
+local function hookRespawnMouse(char)
+    local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+    if hum then hum.Died:Connect(function() dropMouseLock("died") end) end
+    dropMouseLock("CharacterAdded")
+end
+
+if genv.HubRespawnConn then pcall(function() genv.HubRespawnConn:Disconnect() end) end
+genv.HubRespawnConn = LocalPlayer.CharacterAdded:Connect(function(char)
+    task.spawn(function() hookRespawnMouse(char) end)
+end)
+if LocalPlayer.Character then
+    task.spawn(function() hookRespawnMouse(LocalPlayer.Character) end)
+end
